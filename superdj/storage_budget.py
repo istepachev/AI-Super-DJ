@@ -77,7 +77,8 @@ def owned_roots(parent):
         if child.is_dir() and not child.is_symlink():
             marker=child/'.superdj-run.json'
             if marker.is_file():
-                value=json.loads(marker.read_text(encoding='utf8'))
+                try:value=json.loads(marker.read_text(encoding='utf8'))
+                except FileNotFoundError:continue
                 if value.get('schema')=='superdj-temporary-v1':
                     result.append((child,int(value['pid'])))
     return result
@@ -119,9 +120,15 @@ def tree_bytes(root):
     count = 0
     while stack:
         path = stack.pop()
-        with os.scandir(path) as entries:
+        # A different owned session can finish between discovering its scratch
+        # directory and visiting it. Deleted files consume no storage. Permission
+        # errors and links still fail closed; never suppress arbitrary OSError.
+        try:entries=os.scandir(path)
+        except FileNotFoundError:continue
+        with entries:
             for entry in entries:
-                info = entry.stat(follow_symlinks=False)
+                try:info = entry.stat(follow_symlinks=False)
+                except FileNotFoundError:continue
                 tag = getattr(info, 'st_reparse_tag', 0)
                 cloud = tag and (tag & 0xffff0fff) == 0x9000001a
                 if entry.is_symlink() or (tag and not cloud):

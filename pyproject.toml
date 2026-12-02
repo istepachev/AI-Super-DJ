@@ -31,4 +31,4 @@ include = ["superdj*"]
 superdj = ["profiles/*.json"]
 
 [tool.pytest.ini_options]
-testpaths = ["tests"]
+testpaths = ["tests", "tools/transition_pipeline_v2"]

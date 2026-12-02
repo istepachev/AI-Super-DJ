@@ -100,14 +100,18 @@ def _worker(job: dict) -> dict:
             result,resources=master(job['input'],job['output'],mastering_module,
                 target_lufs=job['target_lufs'],ceiling_db=job['ceiling_db'],
                 limiter_lookahead_ms=job.get('limiter_lookahead_ms',5.),
+                bypass_highpass=job.get('bypass_highpass',False),
                 block=job['memory']['block_frames'],scratch=job.get('scratch'),
                 # Sequential file windows avoid I/O/thread overhead measured
                 # in the bounded path; the in-memory adapter keeps its pool.
                 lra_jobs=1)
             return {'path':job['output'],'provenance':{**job['checkout'],'executed':True,
-                'function':'superdj.stream_master.master; audited ordinary upstream preset',
+                'function':('superdj.stream_master.master; explicit highpass bypass' if job.get('bypass_highpass',False)
+                            else 'superdj.stream_master.master; audited ordinary upstream preset'),
                 'ceiling_db':job['ceiling_db'],'memory':job['memory'],'bounded_master':resources,
                 'upstream_measurements_before_encoded_QA':result}}
+        if job.get('bypass_highpass',False):
+            raise ValueError('Explicit highpass bypass is supported by the bounded master only')
         master_track = mastering_module.master_track
         preset = {"target_lufs": job["target_lufs"], "compress_ratio": 1.0, "output_bits": 24,
                   "dither_bits": 24, "processing_oversample": 1, "limiter_lookahead_ms": job.get("limiter_lookahead_ms", 5),
@@ -235,7 +239,9 @@ def _prepare_tracks_uncached(records: list[dict], work_dir: str | Path, *, audam
 
 
 def master_set(input_path, output_path, work_dir, *, bitwize, git="git", target_lufs=-14.0, ceiling_db=-1.5,
-               limiter_lookahead_ms=5.0):
+               limiter_lookahead_ms=5.0, bypass_highpass=False):
+    if type(bypass_highpass) is not bool:
+        raise ValueError('bypass_highpass must be an explicit boolean')
     from .execution import current
     from .resources import admit_master,_disk,GIB
     import soundfile as sf
@@ -245,6 +251,8 @@ def master_set(input_path, output_path, work_dir, *, bitwize, git="git", target_
     if session: session.release_workers()
     info=sf.info(input_path)
     memory=admit_master(info.frames,info.samplerate,info.channels)
+    if bypass_highpass and memory['mode']!='bounded':
+        raise ValueError('Explicit highpass bypass is supported by the bounded master only')
     scratch=session.work if session else Path(work_dir)
     _,scratch_volume,free=_disk(scratch)
     _,output_volume,output_free=_disk(Path(output_path).parent)
@@ -260,6 +268,7 @@ def master_set(input_path, output_path, work_dir, *, bitwize, git="git", target_
     return run_worker({"action": "master", "checkout": checkout_info(bitwize, "bitwize", git),
                        "input": str(input_path), "output": str(output_path), "target_lufs": target_lufs,
                        "ceiling_db": ceiling_db, "limiter_lookahead_ms": limiter_lookahead_ms,
+                       "bypass_highpass": bypass_highpass,
                        'memory':memory,'scratch':str(scratch),
                        'cpu_jobs':session.cpu_jobs if session else 1}, work_dir, "master")
 
@@ -278,6 +287,7 @@ def measure_prepared(records, prepared, work_dir, *, ffmpeg='ffmpeg', ffprobe='f
                 'ffmpeg': ffmpeg_executable(ffmpeg), 'ffprobe': shutil.which(str(ffprobe)) or str(ffprobe)},
                 lambda: measure_audio(item['path'], ffmpeg=ffmpeg, ffprobe=ffprobe,
                     log=Path(work_dir)/f"{record['id']}_prepared_qa.log"), Path(work_dir)/'measurement_artifacts')
+            measured={**measured,'path':str(Path(item['path']).resolve())}
             item.update(source_measurements=measured, loudness_lufs=measured['integrated_lufs'])
         return record['id'], item
     values = session.cpu_map(one, records) if session else list(map(one, records))

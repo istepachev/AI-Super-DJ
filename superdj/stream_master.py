@@ -292,8 +292,11 @@ def write_dithered(audio,path,*,seed=None):
 
 
 def master(input_path,output_path,module,*,target_lufs=-14.,ceiling_db=-1.5,
-           limiter_lookahead_ms=5.,block=65536,scratch=None,seed=None,lra_jobs=1):
-    """Ordinary adapter preset only; arbitrary upstream genre presets stay upstream."""
+           limiter_lookahead_ms=5.,block=65536,scratch=None,seed=None,lra_jobs=1,
+           bypass_highpass=False):
+    """Ordinary bounded preset; explicit highpass bypass preserves an audited mix phase."""
+    if type(bypass_highpass) is not bool:
+        raise ValueError("bypass_highpass must be an explicit boolean")
     from .lra_parallel import parallel_lra
     from .storage_budget import validate_storage_path,temporary_parent
     scratch=Path(scratch) if scratch is not None else temporary_parent()
@@ -316,8 +319,11 @@ def master(input_path,output_path,module,*,target_lufs=-14.,ceiling_db=-1.5,
         source.readers=readers
         work = Path(temporary)
         original = loudness(source,module.pyln.Meter)
-        filtered = highpass(source,work/'filtered.wav')
-        current = loudness(filtered,module.pyln.Meter)
+        # A causal infrasonic filter can shift a bass attack already at the
+        # acoustic boundary. Bypass only by explicit caller choice; the source
+        # is still subject to every master/export timing and true-peak check.
+        filtered = source if bypass_highpass else highpass(source,work/'filtered.wav')
+        current = original if bypass_highpass else loudness(filtered,module.pyln.Meter)
         if not np.isfinite(current):
             raise ValueError('Mastering input is silent or near-silent')
         with parallel_lra(module,jobs=lra_jobs) as lra_report:
@@ -329,7 +335,8 @@ def master(input_path,output_path,module,*,target_lufs=-14.,ceiling_db=-1.5,
                                 gain,ceiling_db,limiter_lookahead_ms,100.)
         else:
             limited = reactive(filtered,work/'limited.wav',module,ceiling_db,gain=gain)
-        filtered.close();filtered.path.unlink()
+        if filtered is not source:
+            filtered.close();filtered.path.unlink()
         final_lufs = loudness(limited,module.pyln.Meter)
         guarded = reactive(limited,work/'guarded.wav',module,ceiling_db,
                            mono=sf.info(input_path).channels==1)
@@ -348,7 +355,8 @@ def master(input_path,output_path,module,*,target_lufs=-14.,ceiling_db=-1.5,
                   final_peak=20*np.log10(peak) if peak>0 else float('-inf'))
     if lra is not None: result['lra']=lra
     return result,dict(mode='bounded',block_frames=block,precision='float64',
-                       filter_and_limiter_state_preserved=True,lra_parallelism=lra_report,
+                       filter_and_limiter_state_preserved=True,highpass_bypassed=bypass_highpass,
+                       lra_parallelism=lra_report,
                        temporary_pcm_removed=True)
 
 

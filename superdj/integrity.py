@@ -79,7 +79,10 @@ def verify_master_rhythm(reference, master, rendered, *, tolerance_seconds=.003)
             for identity,role in ((edge['from'],'tail'),(edge['to'],'head')):
                 track=tracks[identity]
                 audit=(track.get('warp') or {}).get('post_render_transient_audit',{}).get('final',{})
-                if audit.get('maximum_measured_drift_seconds') is None or audit['maximum_measured_drift_seconds']>tolerance_seconds:
+                source_error = audit.get('maximum_measured_drift_seconds')
+                source_reference = max((abs(p['grid_output_seconds']) for p in audit.get('measured', [])), default=0.)
+                if source_error is None or _timing_limit_exceeded(source_error, tolerance_seconds,
+                        reference_seconds=source_reference):
                     raise ValueError('Shared-phase transition lacks a passing acoustic audit')
                 for point in audit.get('measured',[]):
                     if point['role']==role:

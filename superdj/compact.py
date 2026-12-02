@@ -26,7 +26,14 @@ def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_second
             or target_play_seconds < 180 or maximum_play_seconds < target_play_seconds
             or (not allow_long_play and (target_play_seconds > 240 or maximum_play_seconds > 300))):
         raise ValueError("Full playback target must be 180–240 seconds; maximum at most 300")
-    chapter_budget = (plan.get('mixing_preferences') or {}).get('duration_budget_basis') == 'chapter interval'
+    preferences = plan.get('mixing_preferences') or {}
+    chapter_budget = preferences.get('duration_budget_basis') == 'chapter interval'
+    solo_budget = preferences.get('duration_budget_basis') == 'solo excluding overlaps'
+    minimum_solo_seconds = float(preferences.get('minimum_solo_seconds', 60.)) if solo_budget else 8.
+    if solo_budget:
+        target_solo_seconds = float(preferences.get('target_solo_seconds', 210.))
+    if not np.isfinite(minimum_solo_seconds) or not 8 <= minimum_solo_seconds <= maximum_play_seconds:
+        raise ValueError('Minimum solo time must be finite and fit the full playback cap')
     play_low,play_high=(max(120.,target_play_seconds-30),target_play_seconds+30) if allow_long_play else (180.,240.)
     if maximum_solo_seconds is None:maximum_solo_seconds=maximum_play_seconds
     if target_solo_seconds is not None and not 180 <= target_solo_seconds <= 240:
@@ -200,7 +207,7 @@ def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_second
                        for boundary,value in (('start',start),('end',end))):
                     continue
                 solo = core_end - core_start
-                if solo < 8 or solo > maximum_solo_seconds + 1e-6:
+                if solo < minimum_solo_seconds or solo > maximum_solo_seconds + 1e-6:
                     continue
                 if any(start > float(r[0]) or end < float(r[1]) for r in protected):
                     continue
@@ -214,7 +221,8 @@ def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_second
                 if target_solo_seconds is not None:
                     target_distance = abs(solo - target_solo_seconds)
                 score = target_distance / 30 + 20 * max(0, minimum_play_seconds - budgeted)
-                score += 5 * max(0, low-budgeted, budgeted-high) / 30
+                scored_duration = solo if solo_budget else budgeted
+                score += 5 * max(0, low-scored_duration, scored_duration-high) / 30
                 score -= 4 * mean_between(cumulative, core_start, core_end)
                 score -= .5 * (cue_scores.get(round(start, 4), 0) + cue_scores.get(round(end, 4), 0))
                 score += .7 * (mean_between(activity_sum, start, core_start) + mean_between(activity_sum, core_end, end))
@@ -230,7 +238,9 @@ def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_second
                 choices.append((score, start, end, solo, played, head, tail, budgeted))
         # An ordinary source with a supported 3-4 minute chapter must not be
         # shortened merely because its energy/cue score is slightly better.
-        if chapter_budget:
+        if solo_budget:
+            rank = lambda c: (not low <= c[3] <= high, max(0., low-c[3], c[3]-high), c[0], c[1])
+        elif chapter_budget:
             rank = lambda c: (not low <= c[7] <= high,
                               max(0., low-c[7], c[7]-high), c[0], c[1])
         else:
@@ -244,6 +254,9 @@ def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_second
     def deficiency(position, selection):
         if selection is None:
             return 10000.
+        if solo_budget:
+            _,low,high=duration_settings(position)
+            return 20*max(0., minimum_solo_seconds-selection[3])+max(0., low-selection[3], selection[3]-high)
         missing = max(0, minimum_play_seconds - selection[7]) * 20
         duration = float(by_id[order[position]].get('duration', by_id[order[position]].get('duration_seconds')))
         if chapter_budget and position < len(counts):
@@ -315,11 +328,12 @@ def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_second
         full_cap=300.+played-budgeted if intent and intent['kind']=='highlight' else maximum_play_seconds
         sections[identity] = {'start': start, 'end': end, 'source_span_seconds': end - start,
             'predicted_solo_seconds': solo, 'predicted_play_seconds': played,
-            'target_solo_seconds': max(8., desired-(budgeted-solo)), 'maximum_solo_seconds': maximum_solo_seconds,
+            'target_solo_seconds': target_solo_seconds if solo_budget else max(8., desired-(budgeted-solo)), 'maximum_solo_seconds': maximum_solo_seconds,
+            'minimum_solo_seconds': minimum_solo_seconds,
             'target_play_seconds': desired, 'maximum_play_seconds': full_cap,
             'target_play_range_seconds': [low,high], 'allow_long_play': bool(allow_long_play or intent and intent['kind']=='highlight'),
             'playback_intent': intent,
-            'duration_budget_basis': 'chapter interval' if chapter_budget else 'full deck including incoming and outgoing overlaps',
+            'duration_budget_basis': 'solo excluding overlaps' if solo_budget else 'chapter interval' if chapter_budget else 'full deck including incoming and outgoing overlaps',
             'predicted_chapter_seconds': budgeted if chapter_budget else played-(shared_clock(by_id[identity]['bpm'], by_id[order[position+1]]['bpm'], round(counts[position]*4), sample_rate)['duration_seconds'] if position<len(counts) else 0.),
             'minimum_play_seconds': minimum_play_seconds,
             'selection': 'energetic source core; CUE-DETR/structure candidates and valid beat/bar windows; no project timing',

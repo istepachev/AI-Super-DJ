@@ -399,6 +399,13 @@ class Session:
         return self.watch_work(directory.name)
 
     def check_storage(self):
+        started=time.perf_counter()
+        try:return self._check_storage()
+        finally:
+            self.count('storage_checks')
+            self.timed('storage_check_wall',time.perf_counter()-started)
+
+    def _check_storage(self):
         used = self.work_budget.check()
         if self.cache_budget:
             with self.cache_budget.locked():

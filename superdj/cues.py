@@ -48,8 +48,11 @@ def download_checkpoint(directory):
 
 
 def runtime_config() -> dict:
-    path = Path.home() / ".cache" / "superdj" / "runtime.local.json"
-    return json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
+    # One workstation policy path for both the engine and admission. Tests
+    # can isolate that reader without touching a user's configured workspace.
+    from .resource_limits import runtime_path
+    path = runtime_path()
+    return json.loads(path.read_text(encoding="utf-8-sig")) if path.is_file() else {}
 
 
 def configuration() -> dict | None:

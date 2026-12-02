@@ -1,1 +1,12 @@
 * text=auto eol=lf
+# These exact source representations are pinned by the separately reviewed
+# V3 CUE kernel. Git stores normalized text; the checkout reconstructs the
+# original tested bytes without changing the source or relaxing the pin.
+superdj/render.py text eol=crlf
+superdj/sync.py text eol=crlf
+tools/transition_pipeline_v2/attack_feasibility.py text eol=crlf
+tools/transition_pipeline_v2/source_observability_fast.py text eol=crlf
+tools/transition_pipeline_v2/exact_cue_precheck.py text eol=crlf
+tools/transition_pipeline_v2/source_context.py text eol=crlf
+tools/transition_pipeline_v2/candidate_pacing_memo.py text eol=crlf
+tools/transition_pipeline_v2/chapter_contract.py text eol=crlf
