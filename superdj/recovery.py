@@ -216,9 +216,10 @@ def render_with_recovery(plan, records, prepared, output, work, *, renderer=None
     excluded, history = {}, []
     from .execution import current
     indexed=maximum_attempts==3 and current() is not None and hasattr(current(),'render_index')
-    # The index retains the existing shared fresh-work and per-context caps.
-    # Two local CUE alternatives do not constitute a three-failures-per-set cap.
-    limit=1+len(records)+2*max(0,len(records)-1) if indexed else maximum_attempts
+    # Rolling jobs without a render index also admit each join independently.
+    # Two early CUE adjustments must not exhaust the first trial at a later join.
+    per_pair = maximum_attempts == 3 and (indexed or controls.get('rolling_storage'))
+    limit = 1 + len(records) + 2 * max(0, len(records) - 1) if per_pair else maximum_attempts
     window_counts={};working_records=records
     reanchored = set()
     widened = set()
@@ -276,8 +277,10 @@ def render_with_recovery(plan, records, prepared, output, work, *, renderer=None
                     hashes={r['id']:r.get('provenance',{}).get('source_sha256') or r.get('path') for r in working_records}
                     key=(error.outgoing,error.incoming,hashes.get(error.outgoing),hashes.get(error.incoming))
                     used=window_counts.get(key,0)
-                    if indexed and used>=maximum_attempts-1:raise RenderError('Local source-window alternatives exhausted')
-                    candidate, selection = alternative(candidate, working_records, error, excluded,used+1 if indexed else attempt+1,
+                    if per_pair and used >= maximum_attempts - 1:
+                        raise RenderError('Local source-window alternatives exhausted')
+                    candidate, selection = alternative(candidate, working_records, error, excluded,
+                        used + 1 if per_pair else attempt + 1,
                         sample_rate=controls.get('sample_rate',44100), ffmpeg=controls.get('ffmpeg'))
                     window_counts[key]=used+1
             except RenderError:
@@ -302,7 +305,7 @@ def render_with_recovery(plan, records, prepared, output, work, *, renderer=None
             raise RuntimeError('Recovery changed track order')
         rendered['window_recovery'] = {'attempts':history,'alternatives_used':len(history),
             'constraints_relaxed':False,'maximum_attempts':limit,
-            'maximum_window_alternatives_per_pair':maximum_attempts-1 if indexed else None,
+            'maximum_window_alternatives_per_pair':maximum_attempts-1 if per_pair else None,
             'shared_render_index_budget_retained':indexed}
         return rendered, candidate
     raise RuntimeError('Unreachable recovery state')
