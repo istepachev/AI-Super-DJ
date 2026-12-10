@@ -12,13 +12,28 @@ def render_unused_folder(args, records, *, planner, renderer):
     rejected_pairs = set()
     diagnostics = []
     root = Path(args.work).resolve(strict=True)
+    progress_path = root/'rolling_route_recovery.json'
     for position in range(1, 2*len(records)+2):
         trial = copy(args)
         trial.work = str(root/f'route-{position:03}')
         Path(trial.work).mkdir(exist_ok=True)
         try:
             selected = planner(trial, remaining, route={'forbidden_edges': sorted(rejected_pairs)})
-            return renderer(trial, remaining, selected)
+            ordered = selected['order']
+            sections = selected.get('sections', {})
+            short = next((i for i, key in enumerate(ordered)
+                          if sections.get(key, {}).get('predicted_chapter_seconds', 60) < 60-1e-6), None)
+            if short is None:
+                return renderer(trial, remaining, selected)
+            # The outgoing handoff determines the next CUE boundary. At the
+            # end of the set, choose another incoming handoff for that source.
+            side = min(short, len(ordered)-2)
+            pair = tuple(ordered[side:side+2])
+            if pair in rejected_pairs:
+                raise ValueError('The planner reused an unavailable short chapter edge')
+            rejected_pairs.add(pair)
+            diagnostics.append({'refused_edge': pair, 'reason': 'CUE chapter below one minute'})
+            message = f'Replanning the short chapter at {pair}'
         except CompactRouteRefusal as error:
             blocked = set(error.unsupported_auto_sources)
             if blocked:
@@ -42,6 +57,6 @@ def render_unused_folder(args, records, *, planner, renderer):
             rejected_pairs.add(pair)
             diagnostics.append({'refused_edge': pair, 'reason': str(error)})
             message = f'Replanning the audited edge {pair}'
-        write_json(root/'rolling_route_recovery.json', diagnostics)
+        write_json(progress_path, diagnostics)
         print(message, flush=True)
     raise RuntimeError('Automatic rolling route search exhausted its finite edge alternatives')
