@@ -59,6 +59,101 @@ def verify_exported_pcm(master, encoded, *, gain_db=0.):
             'comparison':'every decoded sample against the master; quantization only when required'}
 
 
+def _master_canonical_fronts(native, processed, sample_rate, edge, first, tolerance):
+    """Preserve actual mixed fronts already identified with the source contract.
+
+    Use the actual premix waveform at the observed attack, not a new local
+    novelty peak or the theoretical grid. A front known only from an isolated
+    contribution cannot be newly attributed in the mastered mixture.
+    """
+    from .derived_audio import derived_scope
+    from .native_onset_grid import (causal_reference_band, reference_templates,
+                                    match_reference_templates, REFERENCE_BAND)
+
+    events=[]
+    for check in (edge.get('blended_front_audit') or {}).get('checks', []):
+        if not check.get('role','').endswith(':canonical_initial_front'):continue
+        for row in check.get('recognized', []):
+            if row.get('raw_mixture_identity_confirmed') is not True:continue
+            offset=float(row['seconds']);delay=float(row['delay_seconds'])
+            absolute=edge['set_start_frame']/sample_rate+offset
+            if (not np.isfinite([offset,delay]).all() or offset<0
+                    or offset>(edge['set_end_frame']-edge['set_start_frame'])/sample_rate
+                    or _timing_limit_exceeded(abs(delay),tolerance,reference_seconds=absolute)):
+                raise ValueError('Canonical blend does not contain a passing acoustic front')
+            events.append((absolute+delay-first/sample_rate, absolute, delay, check['role']))
+    if not events:return None
+
+    @derived_scope()
+    def measure():
+        centres=[row[0] for row in events]
+        band=causal_reference_band(native,sample_rate,REFERENCE_BAND)
+        results=[[] for _ in events]
+        for kind,margin in (('initial',.02),('full',.02)):
+            templates,indices=reference_templates(band,centres,kind=kind)
+            if indices!=list(range(len(events))):
+                raise ValueError('Canonical front lacks complete premix context before mastering')
+            before=match_reference_templates(native,sample_rate,centres,templates,
+                    minimum_correlation=.90,minimum_margin=margin)
+            after=match_reference_templates(processed,sample_rate,centres,templates,
+                    minimum_correlation=.90,minimum_margin=margin)
+            for i,(base,row) in enumerate(zip(before,after)):
+                centre,absolute,prior,role=events[i]
+                if not base['eligible'] or abs(base['time']-centre)>1/8000+1e-10 or not row['eligible']:
+                    raise ValueError('Mastered canonical percussion front remains ambiguous')
+                delay=row['time']-centre
+                if _timing_limit_exceeded(abs(prior)+abs(delay),tolerance,reference_seconds=absolute):
+                    raise ValueError('Mastered canonical percussion no longer meets the shared clock tolerance')
+                results[i].append({'view':kind,'delay_seconds':delay,'correlation':row['template_correlation'],
+                    'alternative_peak_margin':row['alternative_peak_margin']})
+        return [{'role':event[3],'frame':round(event[1]*sample_rate),'prior_blend_delay_seconds':event[2],
+                 'maximum_additional_delay_seconds':max(abs(r['delay_seconds']) for r in views),'views':views}
+                for event,views in zip(events,results)]
+
+    return measure()
+
+
+def _master_native_estimate_witnesses(native,processed,sample_rate,edge,first,tolerance):
+    """Preserve a separately proven native body at its physical mixed time."""
+    from .derived_audio import derived_scope
+    from .kick_grid import attack_band,template_attack_rows
+    from .native_onset_grid import reference_templates
+
+    events=[]
+    for check in (edge.get('blended_front_audit') or {}).get('checks',[]):
+        if not check.get('witness_only'):continue
+        for row in check.get('recognized',[]):
+            if row.get('raw_mixture_identity_confirmed') is not True:continue
+            offset=float(row['seconds']);prior=float(row['delay_seconds'])
+            absolute=edge['set_start_frame']/sample_rate+offset
+            if (not np.isfinite([offset,prior]).all() or offset<0
+                    or offset>(edge['set_end_frame']-edge['set_start_frame'])/sample_rate
+                    or _timing_limit_exceeded(abs(prior),tolerance,reference_seconds=absolute)):
+                raise ValueError('Historical mixed bass witness lacks a passing physical timing audit')
+            events.append((absolute+prior-first/sample_rate,absolute,prior,check['role']))
+    if not events:return None
+
+    @derived_scope()
+    def measure():
+        centres=[row[0] for row in events];band=(35,180)
+        templates,indices=reference_templates(attack_band(native,sample_rate,band),centres,kind='full')
+        if indices!=list(range(len(events))):raise ValueError('Historical mixed bass witness lacks complete premix context')
+        before=template_attack_rows(native,sample_rate,centres,templates,minimum_correlation=.90,attack_band_hz=band)
+        after=template_attack_rows(processed,sample_rate,centres,templates,minimum_correlation=.90,attack_band_hz=band)
+        out=[]
+        for (centre,absolute,prior,role),base,row in zip(events,before,after):
+            if not base['eligible'] or abs(base['time']-centre)>1/8000+1e-10 or not row['eligible']:
+                raise ValueError('Mastered historical bass witness remains ambiguous')
+            delay=row['time']-centre
+            if _timing_limit_exceeded(abs(prior)+abs(delay),tolerance,reference_seconds=absolute):
+                raise ValueError('Mastered historical bass witness no longer meets its physical timing tolerance')
+            out.append({'role':role,'frame':round(absolute*sample_rate),'witness_only':True,
+                        'prior_blend_delay_seconds':prior,'additional_delay_seconds':delay,
+                        'correlation':row['template_correlation'],'alternative_peak_margin':row['alternative_peak_margin']})
+        return out
+    return measure()
+
+
 def verify_master_rhythm(reference, master, rendered, *, tolerance_seconds=.003):
     """Verify known shared-clock events survived mastering; uncertainty stops delivery.
 
@@ -95,6 +190,8 @@ def verify_master_rhythm(reference, master, rendered, *, tolerance_seconds=.003)
             original.seek(first);processed.seek(first)
             a=original.read(last-first,dtype='float64',always_2d=True)
             b=processed.read(last-first,dtype='float64',always_2d=True)
+            canonical=_master_canonical_fronts(a,b,sr,edge,first,tolerance_seconds)
+            witnesses=_master_native_estimate_witnesses(a,b,sr,edge,first,tolerance_seconds)
             divisor=math.gcd(sr,8000)
             a=resample_poly(a.mean(axis=1),8000//divisor,sr//divisor)
             b=resample_poly(b.mean(axis=1),8000//divisor,sr//divisor)
@@ -128,8 +225,17 @@ def verify_master_rhythm(reference, master, rendered, *, tolerance_seconds=.003)
                 measured.append({'frame':frame,'views':choices})
             if unresolved:
                 raise ValueError('Mastered attacks remain ambiguous; cannot certify rhythm preservation')
-            reports.append({'from':edge['from'],'to':edge['to'],'verified_events':len(measured),
+            report={'from':edge['from'],'to':edge['to'],'verified_events':len(measured),
                 'maximum_additional_delay_seconds':max(abs(v['delay_seconds']) for p in measured for v in p['views']),
-                'events':measured})
+                'events':measured}
+            if canonical:
+                report['canonical_mixed_fronts']=canonical
+                report['maximum_additional_delay_seconds']=max(report['maximum_additional_delay_seconds'],
+                    max(row['maximum_additional_delay_seconds'] for row in canonical))
+            if witnesses:
+                report['historical_mixed_bass_witnesses']=witnesses
+                report['maximum_additional_delay_seconds']=max(report['maximum_additional_delay_seconds'],
+                    max(abs(row['additional_delay_seconds']) for row in witnesses))
+            reports.append(report)
     return {'verified':True,'tolerance_seconds':tolerance_seconds,'transitions':reports,
             'scope':'preservation of recognized attacks in previously verified shared-phase overlaps'}

@@ -37,6 +37,50 @@ def test_content_identity_rename_and_source_change(tmp_path):
         assert key_for(a) != key_for(b)
 
 
+def test_key_reuses_exact_file_identity_within_each_call(tmp_path, monkeypatch):
+    import superdj.execution as engine
+    source = tmp_path/'source.wav'
+    source.write_bytes(b'old')
+    calls = []
+    original = engine.sha256
+
+    def digest(path):
+        calls.append(Path(path))
+        return original(path)
+
+    monkeypatch.setattr(engine, 'sha256', digest)
+    data = [{'path': str(source), 'copy': source, 'label': 'native'} for _ in range(40)]
+    first = key_for(data)
+    assert len(calls) == 1
+    source.write_bytes(b'new')
+    assert key_for(data) != first and len(calls) == 2
+
+
+def test_temporary_metadata_hits_skip_full_storage_scan_but_producers_are_checked(tmp_path, monkeypatch):
+    with execution(scratch_root=tmp_path) as session:
+        scans, produced = [], []
+        original = session.check_storage
+
+        def check():
+            scans.append(1)
+            return original()
+
+        def produce():
+            produced.append(1)
+            assert scans
+            return {'rows': [{'time': 1.0}]}
+
+        monkeypatch.setattr(session, 'check_storage', check)
+        first = cached('bass_profile', {'input': 1}, produce, session.work)
+        assert len(scans) == 2
+        first['rows'][0]['time'] = 999
+        for _ in range(5):
+            assert cached('bass_profile', {'input': 1}, produce, session.work) == {'rows': [{'time': 1.0}]}
+        assert len(scans) == 2 and len(produced) == 1
+        cached('bass_profile', {'input': 2}, produce, session.work)
+        assert len(scans) == 4 and len(produced) == 2
+
+
 def test_corrupt_missing_objects_recomputed_and_settings_invalidate(tmp_path):
     calls = []
     with execution(tmp_path/'cache') as session:

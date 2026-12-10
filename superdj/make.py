@@ -31,8 +31,30 @@ def _make(args):
     files = collect(args.inputs)
     runtime = runtime_config()
     folder_input=len(args.inputs)==1 and Path(args.inputs[0]).expanduser().is_dir()
+    from .programme import request_from_args,select_pool
+    request=request_from_args(args);selection=None
+    if request and len(files)<2:
+        raise ValueError('Approximate-duration programme requires multiple audio sources')
     exclusions=[]
-    if len(files)>1 and folder_input and not getattr(args,'allow_repeats',False):
+    if request and folder_input:
+        retained=(private_path(args.work)/'programme_playlist.json') if getattr(args,'keep_work',False) and args.work else None
+        if retained is not None and retained.is_file():
+            from .programme import _resume_playlist, append_new_folder_sources
+            from .storage import read_json
+            from .storage_budget import validate_storage_path
+            validate_storage_path(retained)
+            saved=read_json(retained);available=set(files)
+            if not all(Path(track['path']).resolve() in available for track in saved['tracks']):
+                raise ValueError('Retained programme includes a source outside the supplied folder')
+            append_new_folder_sources(saved,files,allow_repeats=getattr(args,'allow_repeats',False))
+            selection=_resume_playlist(saved,saved,request,allow_repeats=getattr(args,'allow_repeats',False),
+                                       ffprobe=runtime.get('ffprobe','ffprobe'))
+        else:
+            selection=select_pool(files,request,ffprobe=runtime.get('ffprobe','ffprobe'),
+                                  allow_repeats=getattr(args,'allow_repeats',False))
+        files=[Path(row['path']) for row in selection['tracks']]
+        exclusions=selection['programme']['excluded_previous_sources']
+    elif len(files)>1 and folder_input and not getattr(args,'allow_repeats',False):
         from .history import unseen_files
         files,exclusions=unseen_files(files)
         if not files:raise ValueError('No unused tracks remain in the folder; provide another collection or explicitly allow repeats')
@@ -62,18 +84,23 @@ def _make(args):
     if (output / f"{name}.flac").exists():
         raise FileExistsError("Choose a new name: an existing master is never overwritten")
     from .render_index import enable as enable_render_index
-    enable_render_index(current(),str(output/name),track_count=len(files))
+    enable_render_index(current(),str(output/name),track_count=(len(selection['programme']['primary_ids']) if selection else len(files)),
+        **({'programme_limit_enabled':False} if selection else {}))
     for key in ("audamcp", "bitwize"):
         if not runtime.get(key):
             raise ValueError("Run setup and configure private runtime.local.json with audited processor paths")
     ffmpeg, ffprobe = runtime.get("ffmpeg", "ffmpeg"), runtime.get("ffprobe", "ffprobe")
     from .resources import preflight
+    probes={str(Path(r['path']).resolve()):(r['duration_seconds'],r['sample_rate'])
+            for r in (selection or {}).get('programme',{}).get('source_probes',[])}
     resources = preflight(files, output=output, scratch=work,
         cache=current().root if current().persistent else None,
         jobs=getattr(args,'jobs',None) or runtime.get('jobs'),devices=runtime.get('gpu_devices',()),ffprobe=ffprobe,sample_rate=1,
+        **({'rolling_storage': True} if getattr(args, 'rolling_storage', False) else {}),
         cpu_jobs=getattr(args,'cpu_jobs',None) or (None if getattr(args,'jobs',None) is not None else runtime.get('cpu_jobs')),
         target_play_seconds=playback_defaults(long_play=getattr(args,'long_play',False),
-            target_play_seconds=getattr(args,'track_play_seconds',None))['target_play_range_seconds'][1])
+            target_play_seconds=getattr(args,'track_play_seconds',None))['target_play_range_seconds'][1],
+        **({'probe':lambda p:probes[str(Path(p).resolve())]} if probes else {}))
     current().jobs = resources['jobs']
     current().cpu_jobs = resources['cpu_jobs']
     current().preparation_overlap = resources['preparation_overlap']
@@ -81,15 +108,20 @@ def _make(args):
     current().resource_policy=resources.get('memory_policy',current().resource_policy)
     current().metrics['resources'] = resources
     short_exclusions=[]
-    if folder_input:
+    if folder_input and not selection:
         files,short_exclusions=_folder_short_sources(files,resources['source_probes'])
         write_json(work/'short_source_exclusions.json',short_exclusions)
         if not files:raise ValueError('No source reaches the one-minute minimum in this automatic folder selection')
         resources['source_probes']=[p for p in resources['source_probes'] if Path(p['path']) in set(files)]
     git = runtime.get("git", "git")
-    records = [{"id": f"track_{i:02}", "path": str(p)} for i, p in enumerate(files, 1)]
-    write_json(work / "playlist.json", {"tracks": records, "selection": "automatic folder history filtering" if folder_input else "all explicit supplied files retained",
-        'excluded_previous_sources':exclusions,'excluded_short_sources':short_exclusions, 'workflow_preferences':preferences})
+    records = selection['tracks'] if selection else [{"id": f"track_{i:02}", "path": str(p)} for i, p in enumerate(files, 1)]
+    playlist=selection or {
+        "tracks": records,
+        "selection": "automatic folder history filtering" if folder_input else "all explicit supplied files retained",
+        "require_unused_sources": folder_input and not getattr(args, 'allow_repeats', False),
+    }
+    playlist.update(excluded_previous_sources=exclusions,excluded_short_sources=short_exclusions,workflow_preferences=preferences)
+    write_json(work / "playlist.json",playlist)
     if len(files) == 1:
         from .resources import admit_master
         probe = resources['source_probes'][0]
@@ -130,12 +162,21 @@ def _make(args):
             "--sample-rate", str(sample_rate)]
     if getattr(args,'long_play',False):argv.append('--long-play')
     if getattr(args,'track_play_seconds',None) is not None:argv += ['--track-play-seconds',str(args.track_play_seconds)]
+    if request:
+        argv += ['--duration-seconds',str(request.target_seconds)]
+        if getattr(args,'reserve_count',None) is not None:argv += ['--reserve-count',str(args.reserve_count)]
+        if getattr(args,'max_chapter_exceptions',None) is not None:argv += ['--max-chapter-exceptions',str(args.max_chapter_exceptions)]
+        if getattr(args,'allow_repeats',False):argv.append('--allow-repeats')
     argv += ["--cache", str(current().root)]
+    if getattr(args, 'rolling_storage', False):
+        argv.append('--rolling-storage')
+    if getattr(args, 'retain_native_attacks', False):
+        argv.append('--retain-native-attacks')
     if runtime.get("beat_checkpoint"):
         argv += ["--checkpoint", runtime["beat_checkpoint"]]
     if runtime.get("beat_device"):
         argv += ["--device", runtime["beat_device"]]
-    main(argv)
+    return main(argv)
 
 
 def _folder_short_sources(files,probes):
@@ -172,6 +213,8 @@ def make(args):
     explicit_cache = getattr(args, 'cache', None)
     cache = None if getattr(args, 'no_cache', False) else (explicit_cache or
         (runtime.get('cache_root') if runtime.get('cache_mode') == 'persistent' else None))
+    if getattr(args, 'rolling_storage', False) and cache is not None:
+        raise ValueError('Rolling storage requires the persistent audio cache to be off')
     jobs = getattr(args,'jobs',None) or runtime.get('jobs',1)
     session = None
     try:

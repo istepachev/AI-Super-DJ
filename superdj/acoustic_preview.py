@@ -15,7 +15,21 @@ def screen_correction(source, warp, initial_audit, sample_rate, directory, *, ru
     """
     from .sync import compensate_backend_drift
     from .execution import current
+    from .attack_candidate import backend_map_signature,native_candidate_state,native_candidate_rank,observation_key
     if warp.get('source_attack_controls_unapplied'):
+        return None
+    initial_state=native_candidate_state(warp,initial_audit)
+    # A cropped preview calibrates only already recognized identities. It
+    # cannot prove a missing mandatory source front suddenly became eligible
+    # in the full deck, so do not spend this preview ladder on shape loss.
+    if not initial_state['coverage_complete'] or initial_state['independent_body_timing_conflict_only']:
+        return None
+    # Avoid writing and stretching cropped decks when the full-deck evidence
+    # cannot propose any change to the actual numeric controls.
+    probe = deepcopy(warp)
+    first_strength = 1.0 if completed_attempts < 2 else .5
+    compensate_backend_drift(probe, initial_audit, sample_rate, strength=first_strength)
+    if backend_map_signature(probe) == backend_map_signature(warp):
         return None
     anchors = warp['anchors']
     source_frames = sf.info(source).frames
@@ -77,6 +91,7 @@ def screen_correction(source, warp, initial_audit, sample_rate, directory, *, ru
                 if info.subtype not in {'FLOAT', 'DOUBLE'} or abs(info.frames-frames)>128:
                     return None
                 local = deepcopy(candidate)
+                local['timing_audit_pcm_start_frame'] = offset
                 local['input_output_beat_mapping'] = {r: [] for r in candidate['input_output_beat_mapping']}
                 local['input_output_beat_mapping'][role] = deepcopy(candidate['input_output_beat_mapping'][role])
                 for point in local['input_output_beat_mapping'][role]:
@@ -85,17 +100,26 @@ def screen_correction(source, warp, initial_audit, sample_rate, directory, *, ru
                 if not local['source_kick_alignment'][role]:
                     local['source_kick_alignment'] = {}
                 else:
+                    # The body contour is checked on the actual complete deck.
+                    local['source_kick_alignment'][role].pop('native_body_landmarks', None)
                     for event in local['source_kick_alignment'][role]['events']:
                         event['output_seconds'] -= offset/sample_rate
+                    for event in (local['source_kick_alignment'][role].get('native_estimate_witnesses')or {}).get('events',[]):
+                        for k in ('output_seconds','canonical_grid_output_seconds'):
+                            if k in event:event[k] -= offset/sample_rate
                 part = audit(source, output, local, sample_rate)
                 for item in part['measured']:
                     for key in ('expected_seconds', 'observed_seconds', 'grid_output_seconds'):
                         item[key] += offset/sample_rate
+                    if 'expected_output_frame' in item:
+                        item['expected_output_frame'] += offset
+                        item['observed_output_frame'] += offset
+                    if 'canonical_grid_output_seconds' in item:item['canonical_grid_output_seconds'] += offset/sample_rate
                 measured.extend(part['measured'])
                 unverified.extend(part['unverified'])
             if current():
                 current().count('acoustic_preview_attempts')
-            key = lambda point: (point['role'], point['beat'], point.get('view'))
+            key = observation_key
             if calibration is None:
                 original = {key(p): p['delay_seconds'] for p in initial_audit['measured']}
                 local = {key(p): p['delay_seconds'] for p in measured}
@@ -109,22 +133,28 @@ def screen_correction(source, warp, initial_audit, sample_rate, directory, *, ru
             calibrated = []
             for point in measured:
                 if key(point) in calibration:
-                    point['delay_seconds'] += calibration[key(point)]
-                    point['observed_seconds'] += calibration[key(point)]
+                    correction = calibration[key(point)]
+                    if 'expected_output_frame' in point:
+                        point['observed_output_frame'] += round(correction * sample_rate)
+                        point['observed_seconds'] = point['observed_output_frame'] / sample_rate
+                        point['delay_seconds'] = (point['observed_output_frame'] - point['expected_output_frame']) / sample_rate
+                    else:
+                        point['delay_seconds'] += correction
+                        point['observed_seconds'] += correction
                     calibrated.append(point)
             if len(calibrated) != len(calibration):
                 return None
             measured = calibrated
             evidence = {'measured': measured, 'unverified': unverified,
                         'maximum_measured_drift_seconds': max((abs(p['delay_seconds']) for p in measured), default=None)}
-            maximum = evidence['maximum_measured_drift_seconds']
-            if maximum is None:
+            state=native_candidate_state(candidate,evidence);rank=native_candidate_rank(state)
+            if rank is None or not state['coverage_complete'] or state['independent_body_timing_conflict_only']:
                 return None
-            if best is None or maximum < best[0]:
-                best = maximum, deepcopy(candidate)
-            if maximum <= .003:
+            if best is None or rank < best[0]:
+                best = rank, deepcopy(candidate),state
+            if state['native_candidate_eligible']:
                 break
-        return best[1] if best and best[0] <= .003 else None
+        return best[1] if best and best[2]['native_candidate_eligible'] else None
     finally:
         # Only this call's private files, never source audio or cached objects.
         for path in directory.iterdir():

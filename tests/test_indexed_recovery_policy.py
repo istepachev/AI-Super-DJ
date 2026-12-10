@@ -18,16 +18,22 @@ def indexed(monkeypatch):
     return execution.current()
 
 
-def test_distinct_failed_pairs_do_not_share_two_window_alternatives(monkeypatch,tmp_path):
-    indexed(monkeypatch);rows,plan=source_plan(4);calls=[]
+@pytest.mark.parametrize('rolling_storage', [False, True])
+def test_distinct_failed_pairs_do_not_share_two_window_alternatives(monkeypatch, tmp_path, rolling_storage):
+    if rolling_storage:
+        monkeypatch.delattr(execution.current(), 'render_index')
+    rows,plan=source_plan(4);calls=[]
     pairs=[('0','1'),('1','2'),('2','3')]
     def render(p,*args,**kwargs):
+        args[-1].mkdir(exist_ok=True)
         calls.append(deepcopy(p))
         if len(calls)<=3:raise TransitionFailure(*pairs[len(calls)-1],'local rhythm coverage')
         return {'passed':True}
-    result,effective=render_with_recovery(plan,rows,{},tmp_path/'out.wav',tmp_path,renderer=render,sample_rate=48000)
+    result,effective=render_with_recovery(plan,rows,{},tmp_path/'out.wav',tmp_path,renderer=render,
+                                         sample_rate=48000,rolling_storage=rolling_storage)
     assert result['passed'] and len(calls)==4 and effective['order']==plan['order']
-    assert result['window_recovery']['shared_render_index_budget_retained']
+    assert result['window_recovery']['shared_render_index_budget_retained'] is not rolling_storage
+    assert result['window_recovery']['maximum_window_alternatives_per_pair'] == 2
 
 
 def test_repeated_pair_still_stops_after_two_window_alternatives(monkeypatch,tmp_path):

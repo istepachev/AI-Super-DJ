@@ -1,5 +1,6 @@
 """Measured bass availability for automatic transition-window selection."""
 from pathlib import Path
+from bisect import bisect_left, bisect_right
 import subprocess
 import os
 import numpy as np
@@ -52,10 +53,14 @@ def _bass_profile(record, *, ffmpeg=None):
 
 def support(profile, start, end):
     """Fraction of source duration with sufficient bass relative to its core."""
+    return _support(profile, start, end, _profile_rows(profile))
+
+
+def _support(profile, start, end, rows):
     if not profile.get('executed') or profile['reference_dbfs'] < -60:
         return 1.  # A genuinely bassless source/control needs another judgment.
     covered, supported = 0., 0.
-    for row in profile['rows']:
+    for row in rows:
         duration = max(0., min(end, row['end']) - max(start, row['time']))
         covered += duration
         if row['bass_dbfs'] >= profile['threshold_dbfs']:
@@ -65,10 +70,14 @@ def support(profile, start, end):
 
 def weak_gap(profile, start, end):
     """Longest weak-bass run; distinguish a short fill from a sustained hole."""
+    return _weak_gap(profile, start, end, _profile_rows(profile))
+
+
+def _weak_gap(profile, start, end, rows):
     if not profile.get('executed') or profile['reference_dbfs'] < -60:
         return 0.
     longest, current = 0., 0.
-    for row in profile['rows']:
+    for row in rows:
         duration = max(0., min(end, row['end']) - max(start, row['time']))
         if not duration:
             continue
@@ -78,3 +87,30 @@ def weak_gap(profile, start, end):
         else:
             current = 0.
     return longest
+
+
+def _profile_rows(profile):
+    return profile['rows'] if profile.get('executed') and profile['reference_dbfs'] >= -60 else ()
+
+
+class BassWindows:
+    """Range queries over the original beat measurements in their original order."""
+
+    def __init__(self, profile):
+        self.profile = profile
+        self.rows = _profile_rows(profile)
+        self.starts = [row['time'] for row in self.rows]
+        self.ends = [row['end'] for row in self.rows]
+        self.ordered = (all(a <= b for a, b in zip(self.starts, self.starts[1:])) and
+                        all(a <= b for a, b in zip(self.ends, self.ends[1:])))
+
+    def _rows(self, start, end):
+        if not self.ordered:
+            return self.rows
+        return self.rows[bisect_right(self.ends, start):bisect_left(self.starts, end)]
+
+    def support(self, start, end):
+        return _support(self.profile, start, end, self._rows(start, end))
+
+    def weak_gap(self, start, end):
+        return _weak_gap(self.profile, start, end, self._rows(start, end))

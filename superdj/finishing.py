@@ -57,7 +57,7 @@ def _promote(items, directory, overwrite):
 
 
 def finish_verified(reference, master, rendered, output, name, *, ffmpeg='ffmpeg',
-                    ffprobe='ffprobe', mp3=True, overwrite=False, parallel=None):
+                    ffprobe='ffprobe', mp3=True, overwrite=False, parallel=None, maximum_flac_bytes=None):
     from .storage import private_path
     from .integrity import verify_master_rhythm
     from .quality import export_audio
@@ -84,7 +84,9 @@ def finish_verified(reference, master, rendered, output, name, *, ffmpeg='ffmpeg
                 return verify_master_rhythm(reference, master, rendered)
         def encode():
             with phase('export_and_checks_wall'):
-                return export_audio(master, stage, name, ffmpeg=ffmpeg, ffprobe=ffprobe, mp3=mp3)
+                limits = ({'maximum_flac_bytes': maximum_flac_bytes}
+                          if maximum_flac_bytes is not None else {})
+                return export_audio(master, stage, name, ffmpeg=ffmpeg, ffprobe=ffprobe, mp3=mp3, **limits)
         if parallel:
             with ThreadPoolExecutor(max_workers=1) as pool:
                 future = pool.submit(copy_context().run, encode)

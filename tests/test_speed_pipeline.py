@@ -12,7 +12,7 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-from superdj.audio import decoded_artifact, read_decoded, decode_mono, decode_wave_file, ffmpeg_executable
+from superdj.audio import decoded_artifact, decoded_scope, read_decoded, decode_mono, decode_wave_file, ffmpeg_executable
 from superdj.execution import execution, stage_fingerprint
 
 
@@ -110,6 +110,121 @@ def test_shared_decode_corruption_recomputed_and_worker_rejects_wrong_format(tmp
         second = decoded_artifact(source, ffmpeg=decoder)
         assert np.isfinite(read_decoded(second, sample_rate=22050, channels=1)).all()
         assert session.metrics['counts']['source_decodes'] == 2
+
+
+def test_scoped_decode_reuses_exact_pcm_then_retires_each_format(tmp_path):
+    decoder = ffmpeg_executable()
+    source = tmp_path/'source.wav'
+    sf.write(source, np.sin(np.arange(8820)/100).astype(np.float32), 44100, subtype='FLOAT')
+    expected = decode_mono(source, ffmpeg=decoder)
+    with execution(scratch_root=tmp_path/'scratch') as session:
+        with decoded_scope():
+            mono = decoded_artifact(source, ffmpeg=decoder)
+            with decoded_scope():
+                assert decoded_artifact(source, ffmpeg=decoder) == mono
+                np.testing.assert_array_equal(read_decoded(mono, sample_rate=22050, channels=1), expected)
+            stereo = decoded_artifact(source, sample_rate=44100, channels=2, ffmpeg=decoder)
+            assert Path(mono['path']).is_file() and Path(stereo['path']).is_file()
+        assert not Path(mono['path']).exists() and not Path(stereo['path']).exists()
+        assert session.metrics['counts']['decode_scope_releases'] == 2
+        assert session.metrics['counts']['decode_scope_released_bytes'] == (mono['frames']+stereo['frames']*2)*4
+        with decoded_scope():
+            rebuilt = decoded_artifact(source, ffmpeg=decoder)
+            assert rebuilt == mono
+            np.testing.assert_array_equal(read_decoded(rebuilt, sample_rate=22050, channels=1), expected)
+        assert session.metrics['counts']['source_decodes'] == 3
+
+
+def test_overlapping_decode_leases_keep_last_reader_and_unscoped_owner(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextvars import copy_context
+    decoder = ffmpeg_executable()
+    source = tmp_path/'source.wav'
+    sf.write(source, np.zeros(4410, dtype=np.float32), 44100, subtype='FLOAT')
+    first_ready, second_ready, first_closed = (threading.Event() for _ in range(3))
+    with execution(scratch_root=tmp_path/'scratch') as session:
+        def first():
+            with decoded_scope():
+                descriptor = decoded_artifact(source, ffmpeg=decoder)
+                first_ready.set()
+                assert second_ready.wait(15)
+            first_closed.set()
+            return descriptor
+
+        def second():
+            assert first_ready.wait(15)
+            with decoded_scope():
+                descriptor = decoded_artifact(source, ffmpeg=decoder)
+                second_ready.set()
+                assert first_closed.wait(15)
+                assert Path(descriptor['path']).is_file()
+                assert np.all(read_decoded(descriptor, sample_rate=22050, channels=1) == 0)
+                return descriptor
+
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            a = pool.submit(copy_context().run, first)
+            b = pool.submit(copy_context().run, second)
+            assert a.result(timeout=30) == b.result(timeout=30)
+        path = Path(a.result()['path'])
+        assert not path.exists()
+        assert session.metrics['counts']['source_decodes'] == 1
+        # A caller explicitly holding an unscoped descriptor still owns the
+        # historical run lifetime, even if it acquires it during a lease.
+        unscoped = copy_context()
+        with decoded_scope():
+            scoped = decoded_artifact(source, ffmpeg=decoder)
+            retained = unscoped.run(decoded_artifact, source, ffmpeg=decoder)
+            assert scoped == retained
+        assert path.is_file()
+        assert session.metrics['counts']['source_decodes'] == 2
+    assert not path.exists()
+
+
+def test_scoped_decode_does_not_change_persistent_cache_lifetime(tmp_path):
+    decoder = ffmpeg_executable()
+    source = tmp_path/'source.wav'
+    sf.write(source, np.zeros(4410, dtype=np.float32), 44100, subtype='FLOAT')
+    with execution(tmp_path/'cache', scratch_root=tmp_path/'scratch') as session:
+        with decoded_scope():
+            descriptor = decoded_artifact(source, ffmpeg=decoder)
+        assert Path(descriptor['path']).is_file()
+        assert decoded_artifact(source, ffmpeg=decoder) == descriptor
+        assert session.metrics['counts']['source_decodes'] == 1
+        assert not session.metrics['counts'].get('decode_scope_releases')
+
+
+def test_analysis_maps_leased_pcm_without_duplicate_file(tmp_path):
+    from superdj.analysis import _decode
+    decoder = ffmpeg_executable()
+    source = tmp_path/'source.wav'
+    sf.write(source, np.sin(np.arange(8820)/100).astype(np.float32), 44100, subtype='FLOAT')
+    expected = decode_mono(source, ffmpeg=decoder)
+    with execution(scratch_root=tmp_path/'scratch') as session:
+        with decoded_scope():
+            marker, mapped = _decode(source, session.root, decoder)
+            descriptor = decoded_artifact(source, ffmpeg=decoder)
+            try:
+                assert marker.stat().st_size == 0
+                assert Path(mapped.filename) == Path(descriptor['path'])
+                np.testing.assert_array_equal(mapped, expected)
+            finally:
+                mapped._mmap.close()
+                marker.unlink()
+        assert not Path(descriptor['path']).exists()
+
+
+def test_scoped_decode_failure_retires_partial_owned_pcm(tmp_path, monkeypatch):
+    decoder = ffmpeg_executable()
+    source = tmp_path/'source.wav'
+    sf.write(source, np.zeros(4410, dtype=np.float32), 44100, subtype='FLOAT')
+    def failed(command, source):
+        Path(command[-1]).write_bytes(b'partial data')
+        raise RuntimeError('interrupted decoder')
+    monkeypatch.setattr('superdj.audio._run', failed)
+    with execution(scratch_root=tmp_path/'scratch') as session:
+        with pytest.raises(RuntimeError, match='interrupted decoder'), decoded_scope():
+            decoded_artifact(source, ffmpeg=decoder)
+        assert not list((session.work/'decoded').glob('*.f32'))
 
 
 def test_zhilin_curve_change_invalidates_only_overlap_objects(tmp_path, monkeypatch):

@@ -16,8 +16,9 @@ def needs_handoff(outgoing_warp,incoming_warp,*,style='default'):
 
 def ambiguous_front(source):
     view=source.get('attack_front_comparison') or {}
+    body_delay=view.get('body_minus_upper_median_seconds')
     return bool(view.get('matched_source_events',0)>=8 and not view.get('upper_front_selected')
-        and view.get('body_minus_upper_median_seconds',0)>.008)
+        and body_delay is not None and body_delay>.008)
 
 def ownership_policy(outgoing_warp,incoming_warp):
     sources=[w.get('source_kick_alignment',{}).get(role,{}) for w,role in ((outgoing_warp or {},'tail'),(incoming_warp or {},'head'))]
@@ -151,8 +152,11 @@ def _foreground_identity_ambiguities(audio,own,other,sample_rate,centres,raw,iso
         and not (b['eligible'] and abs(b['time']-.2-t)>.003)]
     if not candidates:return {}
     from scipy.signal import butter,sosfiltfilt
-    filtered=[sosfiltfilt(butter(3,band,btype='bandpass',fs=sample_rate,output='sos'),x.mean(axis=1))
-              for x in (audio,own,other)]
+    from .derived_audio import derived
+    def band_signal(x):
+        return derived('front_band',x,(sample_rate,tuple(band)),
+            lambda:sosfiltfilt(butter(3,band,btype='bandpass',fs=sample_rate,output='sos'),x.mean(axis=1)))
+    filtered=[band_signal(x) for x in (audio,own,other)]
     result={}
     for i in candidates:
         stamp=raw[i]['time']-.2
@@ -222,12 +226,14 @@ def _foreground_identity_ambiguities(audio,own,other,sample_rate,centres,raw,iso
 def _paired_front_audit(checks,sample_rate):
     """Retain the worst source-aware primary/bass difference on each beat."""
     from .integrity import _timing_limit_exceeded
+    labels='primary/bass/canonical' if any(':canonical_'in check['role'] for check in checks) else 'primary/bass'
     groups={}
     for check in checks:
+        if check.get('witness_only'):continue  # projected native body, not a primary quarter front
         side=check['role'].split(':')[0]
         for point in check['recognized']:
             frame=round(point['seconds']*sample_rate)
-            groups.setdefault(frame,{}).setdefault(side,[]).append(point['delay_seconds'])
+            groups.setdefault(frame,{}).setdefault(side,[]).extend(point.get('paired_timing_delays_seconds',[point['delay_seconds']]))
     pairs=[]
     for frame,views in groups.items():
         if not views.get('head') or not views.get('tail'):continue
@@ -239,11 +245,11 @@ def _paired_front_audit(checks,sample_rate):
                 'maximum_pair_error_seconds':float(worst),'tolerance_seconds':.003,
                 'observed_delays_by_deck':{side:[float(value)for value in values]for side,values in views.items()},
                 'source_failure_ownership_assigned':False,
-                'scope':'worst recognized primary/bass difference in the actual mix; no independent failed source is inferred'}
+                'scope':f'worst recognized {labels} difference in the actual mix; no independent failed source is inferred'}
             raise refusal
         pairs.append(worst)
     return {'coincident_source_beats':len(pairs),'maximum_pair_error_seconds':max(pairs) if pairs else None,
-        'tolerance_seconds':.003,'scope':'worst recognized primary/bass difference across actual audible source contributions; prior coverage gates retained'}
+        'tolerance_seconds':.003,'scope':f'worst recognized {labels} difference across actual audible source contributions; prior coverage gates retained'}
 
 
 def _audible_band_reference_indices(components,role,sample_rate,centres,templates,band,gains,bass_audible,gaps=None,minimum=.90):
@@ -262,11 +268,9 @@ def _audible_band_reference_indices(components,role,sample_rate,centres,template
     if not curves:return list(bass_audible)
     bound=np.maximum.reduce(curves);indices=[i for i,t in enumerate(centres)if 0<=round(t*sample_rate)<len(bound)and bound[round(t*sample_rate)]>=.05]
     if not components or role not in components:return indices
-    from scipy.signal import butter,sosfiltfilt,resample_poly
-    import math
-    own=np.asarray(components[role]);divisor=math.gcd(sample_rate,8000)
-    signal=resample_poly(own.mean(axis=1),8000//divisor,sample_rate//divisor)
-    signal=sosfiltfilt(butter(3,band,btype='bandpass',fs=8000,output='sos'),signal)
+    from .kick_grid import attack_band
+    own=np.asarray(components[role])
+    signal=attack_band(own,sample_rate,band)
     result=[]
     for i in indices:
         center=round(centres[i]*8000);first=center-96;last=first+len(templates[i])
@@ -330,7 +334,8 @@ def verify_blended_fronts(audio,sample_rate,outgoing_warp,incoming_warp,gains,di
         required_views=required_bass_views(source)
         if source.get('initial_front_attack_templates_path'):
             with np.load(source['initial_front_attack_templates_path']) as archive:initial=archive['templates']
-            visible=set(contract.get('initial_front_visible_beats',[]))
+            legacy_initial=bool(source.get('canonical_front_attack_templates_path'))
+            visible=set(contract.get('legacy_initial_front_visible_beats' if legacy_initial else 'initial_front_visible_beats',[]))
             initial_audible=_audible_band_reference_indices(components,role,sample_rate,centres,initial,source.get('attack_band_hz',[100,1400]),gains,bass_audible,audibility_gaps,minimum=.90)
             # A 24 ms unfiltered native shape is not the same signal after
             # separate-band routing or estimated-drum subtraction. Retain
@@ -344,7 +349,7 @@ def verify_blended_fronts(audio,sample_rate,outgoing_warp,incoming_warp,gains,di
                         'status':'short native reference changed by spectral routing; independent full-deck initial-front and ordinary blend checks retained'})
             selected=[i for i in initial_audible if events[i]['beat'] in visible and centres[i] in compatible]
             if selected:
-                required={centres[i] for i in selected if events[i]['beat'] in set(contract.get('initial_front_required_beats',[]))}
+                required={centres[i] for i in selected if events[i]['beat'] in set(contract.get('legacy_initial_front_required_beats' if legacy_initial else 'initial_front_required_beats',[]))}
                 references.append((role+':initial_front',[centres[i] for i in selected],initial[selected],source.get('attack_band_hz',[100,1400]),required))
                 source_coverage[role+':initial_front']={centres[i] for i in selected}
         if source.get('bass_attack_templates_path'):
@@ -364,7 +369,13 @@ def verify_blended_fronts(audio,sample_rate,outgoing_warp,incoming_warp,gains,di
             with np.load(original) as archive:independent=archive['templates']
             required={centres[i] for i in selected if label=='bass' and events[i]['beat'] in required_views['estimate']}
             references.append((role+':estimated_'+label,[centres[i] for i in selected],independent[selected],band,required))
-    if not references:return audio,{'executed':False,'reason':'no audible recognized source attack family','unverified_routed_source_signatures':audibility_gaps}
+    from .native_onset_blend import verify_canonical_blended_fronts
+    from .native_onset_estimate_witness import verify_native_estimate_blended_witnesses
+    if not references:
+        canonical,gaps=verify_canonical_blended_fronts(audio,sample_rate,outgoing_warp,incoming_warp,gains,components)
+        witnesses=verify_native_estimate_blended_witnesses(audio,sample_rate,outgoing_warp,incoming_warp,gains,components)
+        if canonical or witnesses:raise ValueError('Additional actual blend evidence cannot substitute missing ordinary percussion views')
+        return audio,{'executed':False,'reason':'no audible recognized source attack family','unverified_routed_source_signatures':audibility_gaps+gaps}
     original_components={k:v.copy() for k,v in (components or {}).items()}
     current_components={k:v.copy() for k,v in original_components.items()}
     original=audio.copy();corrected=audio.copy();refinements=[];checks=[]
@@ -487,5 +498,8 @@ def verify_blended_fronts(audio,sample_rate,outgoing_warp,incoming_warp,gains,di
             if np.any(np.diff(indices)<=0) or rate_change>=.03:raise ValueError('Final front correction exceeds gentle local rate bounds')
             block=original[first:last];corrected[first:last]=np.column_stack([np.interp(indices,t,block[:,ch]) for ch in (0,1)]).astype('float32');refinements.append({**row,'start_frame':first,'end_frame':last,'context_seconds':2*support,'maximum_local_rate_change':rate_change})
             for key,value in original_components.items():current_components[key][first:last]=np.column_stack([np.interp(indices,t,value[first:last,ch]) for ch in (0,1)]).astype('float32')
+    canonical,gaps=verify_canonical_blended_fronts(corrected,sample_rate,outgoing_warp,incoming_warp,gains,current_components or None)
+    checks.extend(canonical);audibility_gaps.extend(gaps)
+    checks.extend(verify_native_estimate_blended_witnesses(corrected,sample_rate,outgoing_warp,incoming_warp,gains,current_components or None))
     paired=_paired_front_audit(checks,sample_rate)
     return corrected,{'executed':True,'recognized_fronts_only':True,'checks':checks,'paired_source_front_audit':paired,'local_combined_waveform_refinements':refinements,'other_pcm_retained':True,'measurement_limit_seconds':.003,'unverified_routed_source_signatures':audibility_gaps}

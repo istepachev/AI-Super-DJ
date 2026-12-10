@@ -6,6 +6,15 @@ from .timing_safety import SourceWindowFailure
 
 def refine_with_native_clock_recovery(path, warp, sample_rate, evidence, *, enabled=False):
     from .kick_grid import refine_source_controls
+    from .native_onset_references import bound_native_windows,legacy_evidence,refine_confirmed_native_grid
+    bound=bound_native_windows(evidence,warp,sample_rate)
+    if bound is not None:
+        # A confirmed immutable native clock uses independent original/actual
+        # prepared waveform references, not another coarse phase correction.
+        # A physical contradiction on this route is a source failure, never a
+        # license to retry the old delayed-body family.
+        return refine_confirmed_native_grid(path,warp,sample_rate,bound)
+    evidence=legacy_evidence(evidence)
     try:
         return refine_source_controls(path, warp, sample_rate, evidence)
     except SourceWindowFailure as original:

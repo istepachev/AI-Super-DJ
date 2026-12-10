@@ -91,8 +91,8 @@ def reliability(clips, transition):
     rows = []
     for clip, role in zip(clips, ('tail', 'head')):
         final = (clip.get('warp') or {}).get('post_render_transient_audit', {}).get('final', {})
-        recognized = {p['beat'] for p in final.get('measured', []) if p.get('role') == role}
-        unknown = {p['beat'] for p in final.get('unverified', []) if p.get('role') == role} - recognized
+        recognized = {p['beat'] for p in final.get('measured', []) if p.get('role') == role and not p.get('witness_only')}
+        unknown = {p['beat'] for p in final.get('unverified', []) if p.get('role') == role and not p.get('witness_only')} - recognized
         total = len(recognized | unknown)
         rows.append({'id': clip['id'], 'role': role, 'recognized_beats': len(recognized),
             'unknown_beats': len(unknown), 'coverage_fraction': len(recognized)/total if total else None,
@@ -135,6 +135,7 @@ def local_reliability(clips, transition, outgoing, incoming, sample_rate, *, sty
     for clip,role,audio,side in zip(clips,('tail','head'),(outgoing,incoming),('out','in')):
         final=(clip.get('warp') or {}).get('post_render_transient_audit',{}).get('final',{})
         recognized={int(p['beat']) for p in final.get('measured',[]) if p.get('role')==role
+            and not p.get('witness_only')
             and isinstance(p.get('beat'),(int,np.integer)) and 0<p['beat']<count
             and isinstance(p.get('delay_seconds'),(int,float,np.integer,np.floating))
             and np.isfinite(p['delay_seconds']) and abs(p['delay_seconds'])<=.003+1e-12}

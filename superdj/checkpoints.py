@@ -124,7 +124,7 @@ def _verified_export_result(receipt_path,receipt,*,manifest=None,bypass_highpass
     return value['manifest']
 
 
-def finish_checkpoint(receipt_path,*,bypass_highpass=None):
+def finish_checkpoint(receipt_path,*,bypass_highpass=None,replay_pcm=False,compressed_pcm=False,before_publish=None):
     """Run only mastering/final checks/export/publication from a checked premix.
 
     No source analysis, preparation, sequencing or deck renderer is called.
@@ -142,13 +142,15 @@ def finish_checkpoint(receipt_path,*,bypass_highpass=None):
     options=state['receipt']['finishing_options'];runtime=runtime_config()
     if not {'name','output','target_lufs','mp3'}<=options.keys():
         raise ValueError('Checkpoint lacks original finishing parameters')
+    if type(compressed_pcm) is not bool or compressed_pcm and (not replay_pcm or options['mp3']):
+        raise ValueError('Compressed finishing requires replay mastering and FLAC-only delivery')
     name=options['name']
     if not name or Path(name).name!=name or any(c in name for c in '/\\:'):
         raise ValueError('Invalid retained output name')
     if bypass_highpass is None:bypass_highpass=options.get('bypass_highpass',False)
     if type(bypass_highpass)is not bool:raise ValueError('Explicit boolean mastering option required')
     output=private_path(options['output'])
-    from .storage_budget import validate_storage_path
+    from .storage_budget import StorageLimitError,validate_storage_path
     validate_storage_path(output)
     output.mkdir(parents=True,exist_ok=True)
     records=_read(receipt_path.parent/'effective_records.json')
@@ -162,24 +164,42 @@ def finish_checkpoint(receipt_path,*,bypass_highpass=None):
             with phase('verified_exports_restore_wall'):
                 manifest=_verified_export_result(receipt_path,state['receipt'],bypass_highpass=bypass_highpass)
             if manifest is None:
-                master=session.work/'master.wav'
+                master=session.work/('master.flac' if compressed_pcm else 'master.wav')
                 from .resources import admit_master
+                compression = {'compressed_pcm': True} if compressed_pcm else {}
                 session.metrics['master_admission']=admit_master(state['rendered']['total_frames'],
-                    state['rendered']['sample_rate'],state['rendered']['channels'])
+                    state['rendered']['sample_rate'],state['rendered']['channels'],
+                    bypass_highpass=bypass_highpass,replay_pcm=replay_pcm,**compression)
                 with phase('mastering_wall'):
                     mastered=master_set(state['premix'],master,session.work,bitwize=options.get('bitwize') or runtime['bitwize'],
                         git=options.get('git') or runtime.get('git','git'),target_lufs=options['target_lufs'],ceiling_db=-1.5,
-                        bypass_highpass=bypass_highpass)
+                        bypass_highpass=bypass_highpass,replay_pcm=replay_pcm,**compression)
+                export_limit = {}
+                if compressed_pcm:
+                    from shutil import disk_usage
+
+                    remaining = session.work_budget.maximum - session.work_budget.check()
+                    # The stock FFmpeg muxer can slightly exceed its -fs
+                    # threshold. Keep room for that, QA logs and receipts.
+                    admitted = min(remaining, disk_usage(output).free) - 8*1024**2
+                    if admitted <= 0:
+                        raise StorageLimitError('No admitted extent for the verified final FLAC')
+                    export_limit['maximum_flac_bytes'] = admitted
                 with phase('finalization_wall'):
                     mastered['rhythm_preservation'],exports=finish_verified(state['premix'],master,state['rendered'],output,name,
                         ffmpeg=options.get('ffmpeg') or runtime.get('ffmpeg','ffmpeg'),
                         ffprobe=options.get('ffprobe') or runtime.get('ffprobe','ffprobe'),
-                        mp3=options['mp3'],overwrite=options.get('overwrite',False))
+                        mp3=options['mp3'],overwrite=options.get('overwrite',False),**export_limit)
+                if compressed_pcm:
+                    session.check_storage()
                 manifest={'schema_version':1,'created_utc':datetime.now(timezone.utc).isoformat(),
                     'selection_and_analysis':records,'plan':plan,'preparation':prepared,'render':state['rendered'],
                     'mastering':mastered,'exports':exports,'resumed_finishing_checkpoint':str(receipt_path),
                     'listening_review':'pending human audition; finishing does not rerender the programme'}
                 _verified_export_result(receipt_path,state['receipt'],manifest=manifest,bypass_highpass=bypass_highpass)
+                # The verified export is now the durable publication input.
+                # Release the session-owned master before copying that export.
+                master.unlink(missing_ok=True)
             else:session.count('verified_exports_reused')
             names={row['id']:Path(row['path']).stem for row in records}
             lines=['AI Super DJ — timed playlist','']
@@ -189,6 +209,8 @@ def finish_checkpoint(receipt_path,*,bypass_highpass=None):
             (output/(name+'_tracklist.txt')).write_text('\n'.join(lines)+'\n',encoding='utf-8')
             cue=make_cue(manifest)
             if runtime.get('delivery_root'):
+                if before_publish is not None:
+                    before_publish(records, plan, manifest)
                 manifest['delivery']=publish_pair(manifest['exports']['flac']['path'],cue,runtime['delivery_root'])
             write_json(output/(name+'_manifest.json'),manifest)
             registered=register_manifest(manifest,manifest_path=output/(name+'_manifest.json'))
@@ -208,6 +230,9 @@ if __name__=='__main__':
     parser=argparse.ArgumentParser(description='Finish a retained premix without rendering tracks again')
     parser.add_argument('receipt',type=Path)
     parser.add_argument('--bypass-highpass',action='store_true',default=None)
+    parser.add_argument('--replay-pcm',action='store_true')
+    parser.add_argument('--compressed-pcm',action='store_true')
     args=parser.parse_args()
-    result=finish_checkpoint(args.receipt,bypass_highpass=args.bypass_highpass)
+    result=finish_checkpoint(args.receipt,bypass_highpass=args.bypass_highpass,replay_pcm=args.replay_pcm,
+                             compressed_pcm=args.compressed_pcm)
     print('Completed: '+str(result.get('delivery',{}).get('flac') or result['exports']['flac']['path']))
