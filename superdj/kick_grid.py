@@ -518,6 +518,8 @@ def rendered_attack_audit(path,warp,sample_rate):
             audio=f.read(last-first,dtype='float32',always_2d=True)
         centres=[e['output_seconds']-first/sample_rate for e in source['events']]
         protected=warp.get('native_attack_preservation',{}).get('mixture_attack_templates',{}).get(role)
+        is_isolated_peak = source.get('attack_kind') == 'isolated_peak' and not (
+            protected or source.get('attack_templates_path'))
         if protected or source.get('attack_templates_path'):
             with np.load(protected or source['attack_templates_path']) as saved:templates=saved['templates']
             rows=template_attack_rows(audio,sample_rate,centres,templates,minimum_correlation=.90 if protected else .65,attack_band_hz=source.get('attack_band_hz',(100,1400)))
@@ -580,6 +582,9 @@ def rendered_attack_audit(path,warp,sample_rate):
                 pending.append({'role':role,'beat':event['beat'],'view':view,'reason':row.get('reason','output attack ambiguous'),**detail});continue
             actual=first/sample_rate+row['time'];target=event['output_seconds'];delay=actual-target
             frames={}
+            if view == 'primary' and is_isolated_peak:
+                observed_frame = first + round(row['time'] * sample_rate)
+                delay = (observed_frame - round(target * sample_rate)) / sample_rate
             if 'observed_pcm_frame' in row:
                 observed_frame=first+row['observed_pcm_frame']
                 expected_frame=round(target*sample_rate)

@@ -57,6 +57,8 @@ def _readback(path, start, frames, expected):
 
 def append_chapter(clip, section, incoming, outgoing, overlap, edge, destination, rate, copy_region):
     """Write the accepted overlap and solo from the same clock used by rendering."""
+    from .render import RenderError
+
     start = destination.frames
     size = clip['output_frames']
     if incoming + outgoing >= size or bool(incoming) != bool(overlap):
@@ -66,17 +68,17 @@ def append_chapter(clip, section, incoming, outgoing, overlap, edge, destination
     if section.get('duration_budget_basis') == 'chapter interval':
         predicted = section.get('predicted_chapter_seconds')
         if predicted is None or abs(chapter_seconds-predicted) > .05 or chapter_seconds < 60-1/rate:
-            raise ValueError(f"{clip['id']}: actual CUE chapter disagrees with its duration budget")
+            raise RenderError(f"{clip['id']}: actual CUE chapter disagrees with its duration budget")
         ordinary = 180-.05 <= chapter_seconds <= 240+.05
         reason = section.get('chapter_duration_exception_reason')
         if not ordinary and not reason and not section.get('allow_long_play'):
-            raise ValueError(f"{clip['id']}: shortened CUE chapter has no source or constraint exception")
+            raise RenderError(f"{clip['id']}: shortened CUE chapter has no source or constraint exception")
         clip.update(chapter_in_target_range=ordinary, chapter_duration_exception_reason=reason)
     maximum = section.get('maximum_solo_seconds')
     predicted_solo = section.get('predicted_solo_seconds')
     if ((maximum is not None and solo_seconds > maximum+1/rate)
             or (predicted_solo is not None and abs(solo_seconds-predicted_solo) > .05)):
-        raise ValueError(f"{clip['id']}: rendered solo disagrees with the section budget")
+        raise RenderError(f"{clip['id']}: rendered solo disagrees with the section budget")
     if overlap:
         if sf.info(overlap['path']).frames != incoming:
             raise ValueError('Verified overlap length changed')

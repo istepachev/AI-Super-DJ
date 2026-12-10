@@ -1199,6 +1199,18 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
                         'stage':'source-only timing preflight','failed_role':role,
                         'failed_track':identity,'source_timing_evidence':error.evidence,
                         'stretch_not_started':True,'timing_gate_relaxed':False}) from error
+                sync_roles = warp.get('source_kick_alignment', {})
+                clocks = [window.clock for window in (head[identity], tail[identity])
+                          if window and window.clock]
+                # Long, steep R2 ramps can split an isolated hit into two
+                # audible peaks. The short window retains the native attack
+                # shape; the same full-waveform checks still decide acceptance.
+                if (track_engine == 'r2' and track_profile is None and sync_roles
+                        and all(role.get('attack_kind') == 'isolated_peak' for role in sync_roles.values())
+                        and any(clock['beats'] >= 128 and
+                                max(clock['start_bpm'], clock['end_bpm']) >
+                                1.20 * min(clock['start_bpm'], clock['end_bpm']) for clock in clocks)):
+                    engine_args = backend_arguments(track_engine, 'short')
             map_path.write_text("".join(f"{item['source_frame']} {item['output_frame']}\n" for item in warp["anchors"]), encoding="ascii")
             ratio = warp["output_frames"] / source_frames
             warp['rubberband_engine']=track_engine

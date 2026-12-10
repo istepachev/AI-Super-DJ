@@ -122,12 +122,15 @@ def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_second
                 continue
         return choices
 
+    unusable_grids = {}
+
     def automatic_candidates(identity, count):
         # A stock geometry refusal is evidence about this source's window
         # search only. Invalid arrays and unrelated service errors propagate.
         try:
             return candidates(identity, count)
-        except CompactRouteRefusal:
+        except CompactRouteRefusal as error:
+            unusable_grids[identity] = str(error)
             windows[(identity,count,False)] = []
             return []
 
@@ -162,8 +165,9 @@ def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_second
             # auto edge. A pair alone, or a requested overlap, cannot do so.
             unsupported = tuple(identity for identity in pair if not requested and
                                 not any(automatic_candidates(identity,n) for n in automatic_bars))
-            raise CompactRouteRefusal(f"{a['id']} → {b['id']}: no supported common SYNC window", unsupported or pair,
-                                      pair=pair, unsupported_auto_sources=unsupported)
+            reason = next((unusable_grids[key] for key in unsupported if key in unusable_grids),
+                          f"{a['id']} → {b['id']}: no supported common SYNC window")
+            raise CompactRouteRefusal(reason, unsupported or pair, pair=pair, unsupported_auto_sources=unsupported)
         counts.append(chosen)
         explicit.append(requested is not None)
         natives.append(native_beats is not None)
