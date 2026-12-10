@@ -55,6 +55,8 @@ def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_second
     if not np.isfinite(minimum_play_seconds) or minimum_play_seconds < 60 or minimum_play_seconds > target_play_seconds:
         raise ValueError("Minimum selected playback must be 60 seconds or longer")
     result = deepcopy(plan)
+    if prefer_native_fronts:
+        result['prefer_native_fronts'] = True
     by_id = {str(row['id']): row for row in records}
     order = result['order']
     if set(order) != set(by_id) or len(set(order)) != len(order):
@@ -329,6 +331,15 @@ def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_second
                 score += .15 * abs((core_start + core_end) / 2 - duration / 2) / max(duration, 1)
                 choice = (score, start, end, solo, played, head, tail, budgeted)
                 choice_rank = rank(choice)
+                if prefer_native_fronts:
+                    # Rhythm evidence distinguishes two otherwise legal windows.
+                    # A sparse observation is a preference, never a proof of failure.
+                    chapter = played - out_duration
+                    few_fronts = sum(window[3].get('native_primary_count', 8) < 8
+                                     for window in (head, tail))
+                    weak_windows = sum(penalty > 0 for penalty in
+                        (head_penalty[(start, core_start)], tail_penalty[(core_end, end)]))
+                    choice_rank = (chapter < minimum_play_seconds - 1e-6, few_fronts, weak_windows, *choice_rank)
                 if best is None or choice_rank < best_rank:
                     best, best_rank = choice, choice_rank
         selection_cache[cache_key] = best

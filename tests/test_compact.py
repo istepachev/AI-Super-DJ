@@ -53,6 +53,26 @@ def test_short_sources_keep_useful_body_and_record_full_duration_exception():
     assert result['sections']['b']['duration_exception']
 
 
+def test_rolling_cue_prefers_native_fronts_over_a_longer_sparse_intro(monkeypatch):
+    from superdj import native_onset_grid
+
+    rows = [record('a', 250), record('b', 155)]
+    beats = rows[1]['beats']
+    monkeypatch.setattr(native_onset_grid, 'confirmed_record', lambda row: {
+        'corrected_beats_seconds': beats,
+        'observations': [{'source_primary_observed': time >= 48} for time in beats],
+    } if row['id'] == 'b' else None)
+    plan = plan_tracks(rows, mode='fixed')
+    plan['edges'][0]['overlap_bars'] = 8
+    limits = {'b': {'start_choices': [.25, 50.25]}}
+    result = arrange_sync(plan, rows, prefer_native_fronts=True, section_ranges=limits)
+    assert result['sections']['b']['start'] == 50.25
+    assert result['sections']['b']['head_local_evidence']['native_primary_count'] >= 14
+    plan['edges'][0]['cue_locks'] = {'incoming_start_seconds': .25}
+    locked = arrange_sync(plan, rows, prefer_native_fronts=True, section_ranges=limits)
+    assert locked['sections']['b']['start'] == .25
+
+
 def test_compact_respects_explicit_boundaries_and_protected_material():
     rows = [record('a', 420), record('b', 420)]
     rows[1]['protected_ranges'] = [[100, 200]]

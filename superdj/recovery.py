@@ -132,6 +132,7 @@ def alternative(plan, records, failure, excluded, attempt, *, sample_rate, ffmpe
                 target_play_seconds=preferences.get('target_play_seconds',210.),
                 maximum_play_seconds=preferences.get('maximum_play_seconds',300.),
                 allow_long_play=bool(plan.get('long_play_explicit')),
+                prefer_native_fronts=bool(plan.get('prefer_native_fronts')),
                 excluded_sections=blocked, section_ranges=ranges)
         except RenderError:
             continue
