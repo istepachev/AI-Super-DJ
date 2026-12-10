@@ -908,6 +908,9 @@ def _main(argv=None):
             try:
                 with session.phase('analysis_wall'):
                     records = analyze(args, on_analyzed=pipeline.submit if pipeline else None)
+                if args.rolling_storage and args._require_unused_sources and args.mode == 'auto':
+                    from .rolling_route import render_unused_folder
+                    return render_unused_folder(args, records, planner=plan, renderer=render)
                 with session.phase('planning_wall'):
                     planned = plan(args, records)
                 with session.phase('preparation_wait_wall'):

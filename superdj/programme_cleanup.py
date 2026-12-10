@@ -33,10 +33,15 @@ def retire_rolling_analysis(work, analysis_root, rendered):
     from .checkpoints import verify_premix
 
     work = Path(work).resolve(strict=True)
-    if analysis_root.resolve(strict=True) != work/'analysis-checkpoint':
+    analysis_root = analysis_root.resolve(strict=True)
+    if analysis_root == work/'analysis-checkpoint':
+        owner = work
+    elif work.name.startswith('route-') and analysis_root == work.parent/'analysis-checkpoint':
+        owner = work.parent
+    else:
         raise ValueError('Analysis audio does not belong to this set')
     verify_premix(work/'premix.wav', rendered)
-    return _retire_waveforms(work, [analysis_root/'vocals'])
+    return _retire_waveforms(owner, [analysis_root/'vocals'])
 
 
 def _retire_waveforms(boundary, targets):
