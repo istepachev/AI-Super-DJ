@@ -13,7 +13,10 @@ def render_unused_folder(args, records, *, planner, renderer):
     diagnostics = []
     root = Path(args.work).resolve(strict=True)
     progress_path = root/'rolling_route_recovery.json'
-    for position in range(1, 2*len(records)+2):
+    previous = [int(path.name.removeprefix('route-')) for path in root.glob('route-*')
+                if path.name.removeprefix('route-').isdigit()]
+    start = max(previous, default=0)+1
+    for position in range(start, start+2*len(records)+1):
         trial = copy(args)
         trial.work = str(root/f'route-{position:03}')
         Path(trial.work).mkdir(exist_ok=True)

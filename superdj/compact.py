@@ -24,7 +24,8 @@ class CompactRouteRefusal(RenderError):
 def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_seconds=None,
                  target_play_seconds=210., maximum_play_seconds=300.,
                  minimum_play_seconds=60., sample_rate=48000, zhilin=False, ffmpeg=None,
-                 allow_long_play=False, excluded_sections=None, section_ranges=None):
+                 allow_long_play=False, excluded_sections=None, section_ranges=None,
+                 prefer_native_fronts=False):
     """Choose energetic cores and stable overlap windows without project timings.
 
     Factory plans target CUE chapters; explicit legacy plans retain full-deck
@@ -59,6 +60,16 @@ def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_second
     if set(order) != set(by_id) or len(set(order)) != len(order):
         raise ValueError("SYNC selection must retain every unique input")
     windows = {}
+    native_fronts = {}
+    if prefer_native_fronts:
+        from .native_onset_grid import confirmed_record
+
+        for row in records:
+            source = confirmed_record(row)
+            if source:
+                times = np.asarray(source['corrected_beats_seconds'])
+                support = [item['source_primary_observed'] for item in source['observations']]
+                native_fronts[row['id']] = times, np.r_[0, np.cumsum(support)]
 
     def candidates(identity, count, native=False):
         key = identity, count, native
@@ -75,6 +86,7 @@ def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_second
             if metadata is not None:
                 def produce():return _source_windows(row,count,native,sample_rate)
                 value=cached('sync_windows',{'metadata_sha256':metadata,'bars':count,'native':native,
+                    'prefer_native_fronts': prefer_native_fronts,
                     'sample_rate':sample_rate,'algorithm_sha256':hashlib.sha256(Path(__file__).read_bytes()).hexdigest()},produce,session.work)
                 windows[key]=value
                 return value
@@ -98,6 +110,13 @@ def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_second
                 evidence = _local_window_evidence(row, grid[2], window)
                 if not grid[0] and (not evidence['strong_local_neural_evidence'] or evidence['local_timing_confidence'] < .75):
                     continue
+                witness = native_fronts.get(row['id'])
+                if witness is not None:
+                    times, cumulative = witness
+                    first = np.searchsorted(times, window.times[0]+1/sample_rate)
+                    last = np.searchsorted(times, window.times[-1]-1/sample_rate)
+                    evidence['native_primary_count'] = int(cumulative[last]-cumulative[first])
+                    evidence['native_interior_count'] = int(last-first)
                 choices.append((float(window.times[0]), float(window.times[-1]), i, evidence))
             except RenderError:
                 continue
@@ -238,6 +257,16 @@ def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_second
                       for w in heads}
         tail_terms = {tuple(w[:2]): (mean_between(activity_sum, *w[:2]), cue_scores.get(round(w[1], 4), 0))
                       for w in tails}
+        def missing_fronts(window):
+            evidence = window[3]
+            count = evidence.get('native_primary_count')
+            if count is None:
+                return 0.
+            target = max(8., .45*evidence['native_interior_count'])
+            return max(0., 1-count/target)
+
+        head_penalty = {tuple(w[:2]): missing_fronts(w) for w in heads}
+        tail_penalty = {tuple(w[:2]): missing_fronts(w) for w in tails}
         # Only the tails inside the original duration constraints can qualify.
         # Keep the original iteration order and perform the full checks below.
         tail_starts = [w[0] for w in tails]
@@ -283,6 +312,8 @@ def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_second
                 score -= 4 * core_energy(core_start, core_end)
                 score -= .5 * (head_terms[(start, core_start)][1] + tail_terms[(core_end, end)][1])
                 score += .7 * (head_terms[(start, core_start)][0] + tail_terms[(core_end, end)][0])
+                if prefer_native_fronts:
+                    score += 6 * (head_penalty[(start, core_start)] + tail_penalty[(core_end, end)])
                 # After bass has transferred, a late intro break is no longer
                 # covered by the old deck. Prefer windows that avoid a sustained
                 # hole there; brief native fills remain permissible.

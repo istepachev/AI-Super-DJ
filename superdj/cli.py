@@ -132,6 +132,7 @@ def plan(args, records=None, *, route=None, section_ranges=None):
     if all(row.get('downbeats') and row.get('duration', row.get('duration_seconds')) for row in records):
         try:
             result = arrange_sync(result, records, zhilin=preferences['style'] == 'zhilin', ffmpeg=getattr(args, 'ffmpeg', None),
+                **({'prefer_native_fronts': True} if getattr(args, 'rolling_storage', False) else {}),
                 **({'section_ranges': section_ranges} if section_ranges is not None else {}),
                 **({'sample_rate':args.sample_rate} if route and getattr(args,'sample_rate',None) else {}),
                 **{k:playback[k] for k in ['target_play_seconds','maximum_play_seconds','allow_long_play']})
