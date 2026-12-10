@@ -660,7 +660,11 @@ def validate_overlap_attacks(clips,transitions,tolerance_seconds=.003):
         side_maxima=[max((abs(v) for v in side.values()),default=None) for side in sides]
         sparse=len(common)<min(8,beats-1)
         if sparse and (not common or min(map(len,sides))<8 or any(v is None or _timing_limit_exceeded(v,tolerance_seconds/2,reference_seconds=scale)for v,scale in zip(side_maxima,timestamp_scales))):
-            raise ValueError(f"{edge['from']} → {edge['to']}: no adequate shared acoustic attack evidence")
+            failure = ValueError(f"{edge['from']} → {edge['to']}: no adequate shared acoustic attack evidence")
+            failure.evidence = {'stage': 'paired deck attack coverage',
+                                'common_beats': common, 'recognized_attacks_per_side': [len(side) for side in sides],
+                                'maximum_individual_clock_error_seconds': side_maxima}
+            raise failure
         if any(v is not None and _timing_limit_exceeded(v,tolerance_seconds,reference_seconds=scale)for v,scale in zip(side_maxima,timestamp_scales)):
             raise ValueError(f"{edge['from']} → {edge['to']}: an individual rendered attack misses the shared clock by {max(v for v in side_maxima if v is not None)*1000:.2f} ms")
         errors=[{'beat':k,'error_seconds':max((a-b for a in observations[0][k] for b in observations[1][k]),key=abs)} for k in common]

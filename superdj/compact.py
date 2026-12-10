@@ -434,6 +434,8 @@ def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_second
             warnings.append(f"{identity}: source/grid/locks leave {budgeted:.2f}s {'chapter interval' if chapter_budget else 'full playback'} outside the {play_low:g}–{play_high:g}s target; {solo:.2f}s solo")
     for i, edge in enumerate(result['edges']):
         edge.update(transition_policy='sync')
+        if prefer_native_fronts:
+            edge.setdefault('automatic_overlap_width', not explicit[i])
         if not natives[i]:
             edge['overlap_bars'] = counts[i]
         edge.setdefault('cue_locks', {}).update(outgoing_end_seconds=sections[edge['from']]['end'],

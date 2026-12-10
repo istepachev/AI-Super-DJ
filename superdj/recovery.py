@@ -179,6 +179,34 @@ def _short_profile_candidate(records, failure):
         'timing_or_pitch_threshold_changed':False}
 
 
+def widen_sparse_rolling_pair(plan, records, failure, *, sample_rate, ffmpeg):
+    """Try more shared beats when the shorter blend lacks corroboration."""
+    from .compact import CompactRouteRefusal, arrange_sync
+
+    if failure.evidence.get('stage') != 'paired deck attack coverage':
+        return None
+    pair = failure.outgoing, failure.incoming
+    candidate = deepcopy(plan)
+    outgoing, incoming = ((candidate.get('sections') or {}).get(key, {}) for key in pair)
+    if outgoing.get('locked_end', True) or incoming.get('locked_start', True):
+        return None
+    edge = next((edge for edge in candidate['edges'] if (edge['from'], edge['to']) == pair), None)
+    if edge is None or edge.get('automatic_overlap_width') is not True or edge.get('overlap_bars') != 8:
+        return None
+    edge.pop('cue_locks', None)
+    edge['overlap_bars'] = 16
+    preferences = candidate.get('mixing_preferences', {})
+    options = {k: preferences[k] for k in ('target_play_seconds', 'maximum_play_seconds', 'allow_long_play')
+               if k in preferences}
+    try:
+        candidate = arrange_sync(candidate, records, sample_rate=sample_rate, ffmpeg=ffmpeg,
+                                 zhilin=candidate.get('style') == 'zhilin', prefer_native_fronts=True, **options)
+    except CompactRouteRefusal:
+        return None
+    return candidate, {'changed_edge': pair, 'boundary': 'overlap_width',
+                       'previous_bars': 8, 'selected_bars': 16, 'timing_or_pitch_threshold_changed': False}
+
+
 def render_with_recovery(plan, records, prepared, output, work, *, renderer=None, maximum_attempts=3, **controls):
     from .render import render_plan,SourceWindowError
     from .storage import write_json
@@ -193,6 +221,7 @@ def render_with_recovery(plan, records, prepared, output, work, *, renderer=None
     limit=1+len(records)+2*max(0,len(records)-1) if indexed else maximum_attempts
     window_counts={};working_records=records
     reanchored = set()
+    widened = set()
     work = Path(work)
     for attempt in range(limit):
         directory = work if attempt==0 else work/f'alternative-{attempt}'
@@ -232,8 +261,17 @@ def render_with_recovery(plan, records, prepared, output, work, *, renderer=None
                     else:
                         reanchored.add((track, role))
                 profile=fix or (_short_profile_candidate(working_records,error) if indexed else None)
+                grow = None
+                pair = error.outgoing, error.incoming
+                if profile is None and controls.get('rolling_storage') and pair not in widened:
+                    widened.add(pair)
+                    grow = widen_sparse_rolling_pair(candidate, working_records, error,
+                                                     sample_rate=controls.get('sample_rate', 44100),
+                                                     ffmpeg=controls.get('ffmpeg'))
                 if profile is not None:
                     working_records,selection=profile
+                elif grow is not None:
+                    candidate, selection = grow
                 else:
                     hashes={r['id']:r.get('provenance',{}).get('source_sha256') or r.get('path') for r in working_records}
                     key=(error.outgoing,error.incoming,hashes.get(error.outgoing),hashes.get(error.incoming))
