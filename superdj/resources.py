@@ -2,6 +2,7 @@
 from pathlib import Path
 import ctypes
 import json
+import math
 import os
 import shutil
 import subprocess
@@ -110,31 +111,63 @@ def _disk(path):
     return directory, str(directory.stat().st_dev), shutil.disk_usage(directory).free
 
 
-def admit_master(frames, sample_rate, channels=2, *, memory=None):
+def reuse_bounded_master_scratch(frames, channels, *, bypass_highpass=False):
+    """Only reuse the owned stereo DOUBLE highpass file in ordinary RIFF."""
+    return channels == 2 and not bypass_highpass and frames * 2 * 8 + 4096 < 2**32
+
+
+def admit_master(frames, sample_rate, channels=2, *, memory=None, check_storage=True,
+                 bypass_highpass=False,replay_pcm=False,compressed_pcm=False):
     """Select the actual complete master strategy before allocating audio."""
     if frames<=0 or sample_rate<=0 or channels not in (1,2):
         raise ValueError('Invalid mono/stereo complete master geometry')
+    if type(bypass_highpass) is not bool:
+        raise ValueError('Explicit boolean mastering option required')
+    if type(replay_pcm) is not bool:
+        raise ValueError('Explicit boolean replay mastering option required')
+    if type(compressed_pcm) is not bool or compressed_pcm and not replay_pcm:
+        raise ValueError('Compressed master requires explicitly selected replay mastering')
     policy=memory_policy() if memory is None else memory_policy(memory=memory)
     # The upstream path duplicates mono during processing too.
     legacy=int(frames*2*8*6.5+GIB)
-    bounded=legacy>policy['buffer_budget_bytes'] or policy['constrained']
+    bounded=replay_pcm or legacy>policy['buffer_budget_bytes'] or policy['constrained']
     block=65536 if policy['constrained'] else 262144
     required=512*1024**2+block*2*8*20 if bounded else legacy
     if policy['buffer_budget_bytes']<required:
         raise MemoryError('Insufficient safe RAM for even the bounded complete master; '
                           'retain the verified premix and retry when memory is available')
+    # Reuse keeps one stereo DOUBLE and one staged stereo PCM24 at peak.
+    # The other routes can have two stereo DOUBLE passes at once.
+    reuse = bounded and not replay_pcm and reuse_bounded_master_scratch(frames, channels,
+                                                                      bypass_highpass=bypass_highpass)
+    if replay_pcm:
+        peak_bytes_per_frame = channels * 3
+    else:
+        peak_bytes_per_frame = 2 * (8 + 3) if reuse else 2 * 2 * 8
+    maximum_master_bytes = None
+    if compressed_pcm:
+        # Admit a conservative raw-equivalent extent plus codec framing. The
+        # worker's bounded FLAC output enforces this actual byte cap.
+        maximum_master_bytes = frames * channels * 3 + ((frames+255)//256)*128 + 1048576
+        temporary_pcm_bytes = maximum_master_bytes + 8*1024**2
+    else:
+        temporary_pcm_bytes = int(frames * peak_bytes_per_frame + GIB) if bounded else 0
     from .execution import current
     active=current()
-    if active is not None and bounded:
-        active.work_budget.check(additional=int(frames*2*8*3+GIB))
+    if active is not None and bounded and check_storage:
+        active.work_budget.check(additional=temporary_pcm_bytes)
     return {'frames':frames,'sample_rate':sample_rate,'required_bytes_estimate':required,
             'legacy_required_bytes_estimate':legacy,'mode':'bounded' if bounded else 'upstream',
-            'block_frames':block,'temporary_pcm_bytes_estimate':int(frames*2*8*3+GIB) if bounded else 0,
+            'block_frames':block,'temporary_pcm_bytes_estimate':temporary_pcm_bytes,
+            'reused_double_scratch':reuse, 'replayed_exact_stages':replay_pcm,
+            **({'compressed_private_master': True, 'maximum_master_bytes': maximum_master_bytes}
+               if compressed_pcm else {}),
             **policy}
 
 
 def preflight(files, *, output, scratch=None, cache=None, jobs=None, cpu_jobs=None, devices=(), ffprobe='ffprobe',
-              sample_rate=44100, target_play_seconds=240., machine=None, probe=None, disk=None):
+              sample_rate=44100, target_play_seconds=240., machine=None, probe=None, disk=None,
+              rolling_storage=False):
     files = list(files)
     machine = hardware() if machine is None else machine
     disk = disk or _disk
@@ -200,12 +233,20 @@ def preflight(files, *, output, scratch=None, cache=None, jobs=None, cpu_jobs=No
     from .execution import current
     active = current()
     estimate = int(source_pcm*4+rendered_pcm*10)
+    if rolling_storage and len(files) > 1:
+        largest_pcm = max(duration for duration, _ in rows)*rate*8
+        # Source stems, the accumulating premix and one pair's working PCM
+        # coexist. The stems are released before compressed-master admission.
+        estimate = math.ceil(max(2*source_pcm + rendered_pcm + 11*largest_pcm, 2.7*rendered_pcm))
     if active is not None and estimate > active.work_budget.maximum:
         from .storage_budget import StorageLimitError
         raise StorageLimitError(f'Working-storage estimate {estimate/GIB:.1f} GiB exceeds the selected {active.work_budget.maximum/GIB:g} GiB limit; choose a larger --scratch-max-gib or a smaller set')
-    allocations = [(scratch or Path(tempfile.gettempdir())/'superdj-scratch', int(source_pcm*4+rendered_pcm*10)),
-                   (output, int(rendered_pcm*2))]
-    allocations.append((cache or tempfile.gettempdir(), int(source_pcm*4+(rendered_pcm*3 if cache else 0))))
+    if rolling_storage and len(files) > 1:
+        allocations = [(scratch or output, estimate), (output, int(rendered_pcm*.82))]
+    else:
+        allocations = [(scratch or Path(tempfile.gettempdir())/'superdj-scratch', estimate),
+                       (output, int(rendered_pcm*2))]
+        allocations.append((cache or tempfile.gettempdir(), int(source_pcm*4+(rendered_pcm*3 if cache else 0))))
     volumes = {}
     for path, required in allocations:
         directory, identity, free = disk(path)

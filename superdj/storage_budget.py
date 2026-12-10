@@ -1,5 +1,5 @@
 """Bounded generated audio storage. Originals and models are never eviction targets."""
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 import json
 import math
@@ -9,11 +9,15 @@ import stat
 import time
 import uuid
 import tempfile
+import threading
 
 GIB = 1024 ** 3
 DEFAULT_CACHE_GIB = 50
 DEFAULT_WORK_GIB = 64
 DEFAULT_TOTAL_GB = 64
+# A group of known metadata writes is one finite application admission. It is
+# not permission to start new audio producers or a persistent storage cache.
+METADATA_BATCH_BYTES = 8 * 1024 ** 2
 
 
 class StorageLimitError(OSError):
@@ -109,11 +113,23 @@ def gib(value, name):
     return int(value * GIB)
 
 
+def _reject_storage_link(info):
+    tag = getattr(info, 'st_reparse_tag', 0)
+    cloud = tag and (tag & 0xffff0fff) == 0x9000001a
+    if stat.S_ISLNK(info.st_mode) or (tag and not cloud):
+        raise StorageLimitError('Storage tree contains a link; choose a dedicated physical folder')
+
+
 def tree_bytes(root):
     """Metadata only, bounded to the specified owned tree; no directory symlinks."""
-    root = Path(root)
-    if not root.exists():
-        return 0
+    # Keep the native scandir paths rather than creating a pathlib object for
+    # every directory. DirEntry.stat(follow_symlinks=False) already supplies
+    # file type and the Windows reparse tag, so no second is_symlink query is
+    # needed. Every scan still observes every currently enumerated file size.
+    root = os.fspath(root)
+    try:root_info = os.lstat(root)
+    except FileNotFoundError:return 0
+    _reject_storage_link(root_info)
     total = 0
     started = time.monotonic()
     stack = [root]
@@ -129,12 +145,9 @@ def tree_bytes(root):
             for entry in entries:
                 try:info = entry.stat(follow_symlinks=False)
                 except FileNotFoundError:continue
-                tag = getattr(info, 'st_reparse_tag', 0)
-                cloud = tag and (tag & 0xffff0fff) == 0x9000001a
-                if entry.is_symlink() or (tag and not cloud):
-                    raise StorageLimitError('Storage tree contains a link; choose a dedicated physical folder')
+                _reject_storage_link(info)
                 if stat.S_ISDIR(info.st_mode):
-                    stack.append(Path(entry.path))
+                    stack.append(entry.path)
                 elif stat.S_ISREG(info.st_mode):
                     total += info.st_size
                 count += 1
@@ -294,6 +307,7 @@ class WorkBudget:
         self.roots = []
         self.peak = 0
         self.parents = []
+        self._guard = threading.RLock()
         for root in roots:
             self.watch(root)
 
@@ -301,35 +315,158 @@ class WorkBudget:
         validate_storage_path(root)
         root = Path(root).resolve()
         shared=shared_workspace(root)
-        if shared:
-            self.maximum=min(self.maximum,shared[1])
-            root=shared[0]  # Direct SDK budgets also count the complete folder.
-        if not any(root == parent or root.is_relative_to(parent) for parent in self.roots):
-            self.roots = [p for p in self.roots if not p.is_relative_to(root)] + [root]
+        with self._guard:
+            if shared:
+                self.maximum=min(self.maximum,shared[1])
+                root=shared[0]  # Direct SDK budgets also count the complete folder.
+            if not any(root == parent or root.is_relative_to(parent) for parent in self.roots):
+                self.roots = [p for p in self.roots if not p.is_relative_to(root)] + [root]
 
     def watch_parent(self,parent):
         parent=Path(parent).resolve()
-        if parent not in self.parents:
-            self.parents.append(parent)
-        self.watch(parent)
+        with self._guard:
+            if parent not in self.parents:
+                self.watch(parent)
+                self.parents.append(parent)
 
     def usage(self):
-        roots=list(self.roots)
-        for parent in self.parents:
-            roots.extend(root for root,_ in owned_roots(parent))
-        unique=[]
-        for root in sorted(set(roots),key=lambda p:len(p.parts)):
-            if not any(root.is_relative_to(p) for p in unique):unique.append(root)
-        used = sum(tree_bytes(root) for root in unique)
-        self.peak = max(self.peak, used)
-        return used
+        with self._guard:
+            roots=list(self.roots)
+            for parent in self.parents:
+                # watch_parent() already covers the entire parent, or the
+                # shared configured root above it. Re-reading every run marker
+                # at each admission would count no additional byte.
+                if not any(parent.is_relative_to(root) for root in roots):
+                    roots.extend(root for root,_ in owned_roots(parent))
+            unique=[]
+            for root in sorted(set(roots),key=lambda p:len(p.parts)):
+                if not any(root.is_relative_to(p) for p in unique):unique.append(root)
+            measure = tree_bytes
+            if os.name == 'nt':
+                from .windows_storage_scan import windows_tree_bytes
+                measure = windows_tree_bytes
+            used = sum(measure(root) for root in unique)
+            self.peak = max(self.peak, used)
+            return used
 
     def check(self, additional=0):
-        used=self.usage()
-        if used + additional > self.maximum:
-            raise StorageLimitError(f'Working-storage limit exceeded: {(used+additional)/GIB:.2f} GiB required, '
-                                    f'{self.maximum/GIB:g} GiB allowed. Increase --scratch-max-gib or use a smaller set; audio quality is unchanged.')
-        return used
+        with self._guard:
+            used=self.usage()
+            if used + additional > self.maximum:
+                raise StorageLimitError(f'Working-storage limit exceeded: {(used+additional)/GIB:.2f} GiB required, '
+                                        f'{self.maximum/GIB:g} GiB allowed. Increase --scratch-max-gib or use a smaller set; audio quality is unchanged.')
+            return used
+
+    def _metadata_target(self, path):
+        from .storage import private_path
+        target=private_path(path)
+        validate_storage_path(target)
+        if not any(target!=root and target.is_relative_to(root) for root in self.roots):
+            raise StorageLimitError('Metadata destination is outside the watched working-storage roots')
+        return target
+
+    def _metadata_lock_paths(self):
+        # All cooperating metadata writers sharing a watched physical root use
+        # the same OS-released lock. An ordinary audio stage still has its stock
+        # resource admission; neither this lock nor an estimate is an OS quota.
+        paths=[]
+        for root in sorted(set(self.roots),key=lambda p:os.path.normcase(str(p))):
+            path=root/'.storage'/'metadata-quota.lock'
+            validate_storage_path(path)
+            candidate=path
+            while True:
+                try:info=os.lstat(candidate)
+                except FileNotFoundError:pass
+                else:
+                    _reject_storage_link(info)
+                    if (candidate==path and not stat.S_ISREG(info.st_mode)) or (candidate!=path and not stat.S_ISDIR(info.st_mode)):
+                        raise StorageLimitError('Metadata admission lock is not in a physical directory')
+                if candidate==root:break
+                candidate=candidate.parent
+            paths.append(path)
+        return paths
+
+    @contextmanager
+    def _metadata_admission(self, additional):
+        from .resource_config import _lock
+        locks=self._metadata_lock_paths()
+        # The first lock file contributes one byte to the same storage tree.
+        # Do not even create it when the requested block cannot be admitted.
+        absent=0
+        for path in locks:
+            try:absent+=path.stat().st_size==0
+            except FileNotFoundError:absent+=1
+        if absent:self.check(additional=additional+absent)
+        with ExitStack() as stack:
+            for path in locks:
+                stack.enter_context(_lock(path,timeout=120.))
+            # Never reuse a previous root-size observation for a new admission;
+            # this scan occurs AFTER acquiring the interprocess writer lock.
+            yield self.check(additional=additional)
+
+    def _write_metadata_item(self, target, payload):
+        from .storage import _write_json_bytes
+        # Revalidate immediately before creation: a destination renamed or
+        # redirected after block admission must not be written under a new path.
+        if self._metadata_target(target)!=target:
+            raise StorageLimitError('Metadata destination changed during storage admission')
+        _write_json_bytes(target,payload,expected_target=target)
+        info=os.lstat(target);_reject_storage_link(info)
+        if not stat.S_ISREG(info.st_mode) or info.st_size!=len(payload):
+            raise StorageLimitError('Metadata size changed during atomic write')
+
+    def write_metadata(self, path, value):
+        """Admit one compact private JSON object against a fresh exact scan.
+
+        The actual serialized and written sizes are checked. Ordinary stage
+        boundary checks still observe any unrelated concurrent external writes;
+        near the shared limit also perform an immediate whole-tree post-check.
+        Return the exact bytes written for a caller's local metadata ledger.
+        """
+        from .storage import _encode_json
+        payload=_encode_json(value,compact=True)
+        with self._guard:
+            target=self._metadata_target(path)
+            additional=len(payload)+4096
+            with self._metadata_admission(additional) as used:
+                self._write_metadata_item(target,payload)
+                if used+additional>=self.maximum-METADATA_BATCH_BYTES:self.check()
+        return len(payload)
+
+    def write_metadata_batch(self, items):
+        """Write finite known (path, JSON value) metadata in admitted blocks.
+
+        A block serializes each payload exactly once, includes all new bytes
+        (even replacements, whose old bytes already count in the pre-scan),
+        and checks the physical tree both before and after the block. New
+        blocks always re-scan; unrelated external growth is never credited
+        as a stale free-space estimate. A large single object occupies its own
+        block. Earlier complete blocks remain valid if a later one is refused.
+        """
+        from .storage import _encode_json
+        count=0;block=[];size=0;seen=set()
+        def finish():
+            if not block:return
+            with self._metadata_admission(size+4096):
+                try:
+                    for target,payload in block:self._write_metadata_item(target,payload)
+                finally:
+                    # Check actual writes even if an atomic replacement or
+                    # external operation failed part-way through the block.
+                    self.check()
+        with self._guard:
+            for path,value in items:
+                target=self._metadata_target(path)
+                if target in seen:raise ValueError('Duplicate metadata destination in one batch')
+                seen.add(target)
+                if len(seen)>200000:
+                    raise StorageLimitError('Metadata batch has too many destinations for the bounded working tree')
+                payload=_encode_json(value,compact=True)
+                if block and size+len(payload)>METADATA_BATCH_BYTES:
+                    finish();count+=len(block);block=[];size=0
+                block.append((target,payload));size+=len(payload)
+            finish();count+=len(block)
+        return count
 
 
 def limits(runtime=None):

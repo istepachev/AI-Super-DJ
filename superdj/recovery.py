@@ -1,6 +1,7 @@
 """Bounded alternative-window search; explicit montage constraints stay fixed."""
 from copy import deepcopy
 from pathlib import Path
+import math
 
 from .render import RenderError
 from .transition_quality import TransitionFailure
@@ -8,12 +9,32 @@ from .transition_quality import TransitionFailure
 
 def unsupported_attack_events(evidence,role):
     """Retain physical source positions across every required timing view."""
-    timing=evidence.get('source_timing_evidence',{}).get('short_term_timing_continuity',{})
+    source_timing=evidence.get('source_timing_evidence',{})
+    timing=source_timing.get('short_term_timing_continuity',{})
     rate_positions=list(timing.get('worst_source_seconds',[])) if evidence.get('failed_role')==role and not timing.get('passed',True) else []
+    # A source-only contradiction can refuse before the warp report exists.
+    # Retain its exact original physical coordinate, not the next window's
+    # relative beat label. Unverified candidates never become exclusions.
+    source_positions=[]
+    if evidence.get('failed_role')==role:
+        for row in source_timing.get('native_contradictions',[]):
+            point=(row.get('tested_visibility') or {}).get('original_source_seconds')
+            if isinstance(point,(int,float)) and not isinstance(point,bool) and math.isfinite(point):source_positions.append(float(point))
+        candidate=source_timing.get('source_seconds',source_timing.get('candidate_source_seconds'))
+        if isinstance(candidate,(int,float)) and not isinstance(candidate,bool) and math.isfinite(candidate):
+            for name in ('native_mixture_reference','native_estimated_percussion_reference','original_mixture_reference',
+                         'original_estimated_percussion_reference','prepared_original_reference'):
+                view=source_timing.get(name) or {}
+                delay=view.get('delay_seconds')
+                if ((view.get('recognized') is True or view.get('native_unique') is True)
+                        and isinstance(delay,(int,float)) and math.isfinite(delay) and abs(delay)>.003):
+                    source_positions.append(float(candidate));break
     if role in evidence.get('canonical_attack_rejections',{}):
         return list(dict.fromkeys([*evidence['canonical_attack_rejections'][role],*rate_positions]))
     source=evidence.get('warp',{}).get('source_kick_alignment',{}).get(role,{})
-    points=[p for p in evidence.get('final_attack',{}).get('measured',[]) if p['role']==role]
+    all_points=[p for p in evidence.get('final_attack',{}).get('measured',[]) if p['role']==role]
+    points=[p for p in all_points if not p.get('witness_only')]
+    witnesses=[p for p in all_points if p.get('witness_only')]
     from .source_observability import required_bass_views
     required=required_bass_views(source)
     observed={p['beat'] for p in points if p.get('view')=='bass_body'}
@@ -22,8 +43,16 @@ def unsupported_attack_events(evidence,role):
     initial=set(source.get('native_mixture_reference',{}).get('initial_front_required_beats',[]))
     initial_observed={p['beat'] for p in points if p.get('view')=='initial_front'}
     failed.update(initial-initial_observed)
+    primary=set(source.get('native_mixture_reference',{}).get('canonical_primary_required_beats',[]))
+    primary_observed={p['beat'] for p in points if p.get('view')=='primary'}
+    failed.update(primary-primary_observed)
     failed.update(p['beat'] for p in points if abs(p.get('delay_seconds',0.))>.003)
-    return list(dict.fromkeys([*[p['source_seconds'] for p in source.get('events',[]) if p['beat'] in failed],*rate_positions]))
+    estimate=source.get('native_estimate_witnesses') or {}
+    missed_estimate=set(estimate.get('required_mixture_beats',[]))-{p['beat'] for p in witnesses if p.get('view')=='native_estimate_mixture'}
+    missed_estimate.update(set(estimate.get('required_estimated_beats',[]))-{p['beat'] for p in witnesses if p.get('view')=='native_estimate_estimated'})
+    missed_estimate.update(p['beat'] for p in witnesses if abs(p.get('delay_seconds',0.))>.003)
+    return list(dict.fromkeys([*[p['source_seconds'] for p in source.get('events',[]) if p['beat'] in failed],
+        *[p['source_seconds'] for p in estimate.get('events',[]) if p['beat'] in missed_estimate],*source_positions,*rate_positions]))
 
 
 def alternative(plan, records, failure, excluded, attempt, *, sample_rate, ffmpeg):
@@ -151,7 +180,7 @@ def _short_profile_candidate(records, failure):
 
 
 def render_with_recovery(plan, records, prepared, output, work, *, renderer=None, maximum_attempts=3, **controls):
-    from .render import render_plan
+    from .render import render_plan,SourceWindowError
     from .storage import write_json
     renderer = renderer or render_plan
     original = deepcopy(plan)
@@ -163,20 +192,43 @@ def render_with_recovery(plan, records, prepared, output, work, *, renderer=None
     # Two local CUE alternatives do not constitute a three-failures-per-set cap.
     limit=1+len(records)+2*max(0,len(records)-1) if indexed else maximum_attempts
     window_counts={};working_records=records
+    reanchored = set()
     work = Path(work)
     for attempt in range(limit):
         directory = work if attempt==0 else work/f'alternative-{attempt}'
         try:
             rendered = renderer(candidate, working_records, prepared, output, directory, **controls)
-        except TransitionFailure as error:
+        except (TransitionFailure,SourceWindowError) as error:
+            if isinstance(error,SourceWindowError):
+                # The stock clip wrapper normally supplies this directed
+                # context. Preserve the same native finite search for a
+                # direct/cache replay source-boundary refusal as well.
+                order=candidate['order'];identity=error.identity
+                if identity not in order or len(order)<2:raise
+                position=order.index(identity)
+                edge=candidate['edges'][position if error.roles==['tail'] and position<len(order)-1 else max(0,position-1)]
+                error=TransitionFailure(edge['from'],edge['to'],str(error),
+                    {'failed_track':identity,'failed_roles':error.roles,**error.evidence})
             history.append({'attempt':attempt+1,'from':error.outgoing,'to':error.incoming,
                 'reason':str(error),'evidence':error.evidence})
             write_json(work/'window_recovery.json', {'status':'searching','attempts':history})
             if attempt+1>=limit:
                 write_json(work/'window_recovery.json', {'status':'failed','attempts':history})
-                raise
+                error.failed_candidate_plan=deepcopy(candidate)
+                error.failed_candidate_records=deepcopy(working_records)
+                raise error
             try:
-                profile=_short_profile_candidate(working_records,error) if indexed else None
+                from .native_clock_reanchor import reanchor_verified_clock
+
+                fix = reanchor_verified_clock(working_records, candidate, error) if indexed else None
+                if fix:
+                    track = fix[1]['changed_track']
+                    role = error.evidence.get('failed_role')
+                    if (track, role) in reanchored:
+                        fix = None
+                    else:
+                        reanchored.add((track, role))
+                profile=fix or (_short_profile_candidate(working_records,error) if indexed else None)
                 if profile is not None:
                     working_records,selection=profile
                 else:
@@ -189,9 +241,22 @@ def render_with_recovery(plan, records, prepared, output, work, *, renderer=None
                     window_counts[key]=used+1
             except RenderError:
                 write_json(work/'window_recovery.json', {'status':'failed','attempts':history})
+                error.failed_candidate_plan=deepcopy(candidate)
+                error.failed_candidate_records=deepcopy(working_records)
                 raise error
             history[-1]['selection'] = selection
+            # Retain exact next native proposal before it executes. A later
+            # complete-set pacing or service failure must not lose the last
+            # selected geometry/profile or pretend that it was accepted.
+            write_json(work/'window_recovery.json', {'status':'searching','attempts':history})
             continue
+        except RenderError as error:
+            from .playtime_policy import PlaytimeRefusal
+            if isinstance(error.__cause__,PlaytimeRefusal):
+                error.failed_candidate_plan=deepcopy(candidate)
+                error.failed_candidate_records=deepcopy(working_records)
+                write_json(work/'window_recovery.json',{'status':'pacing_refused','attempts':history})
+            raise
         if candidate['order'] != original['order']:
             raise RuntimeError('Recovery changed track order')
         rendered['window_recovery'] = {'attempts':history,'alternatives_used':len(history),

@@ -2,12 +2,23 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from bisect import bisect_left, bisect_right
 from itertools import product
 import numpy as np
 
 from .render import RenderError, _Window, _grid, _beat_window, _local_window_evidence, _local_validation_possible
 from .sync import shared_clock
-from .rhythm import bass_profile, support, weak_gap
+from .rhythm import BassWindows, bass_profile
+
+
+class CompactRouteRefusal(RenderError):
+    """Finite source/geometry refusal with the affected route context."""
+
+    def __init__(self, message, source_ids, *, pair=None, unsupported_auto_sources=()):
+        super().__init__(message)
+        self.source_ids = tuple(source_ids)
+        self.pair = tuple(pair) if pair is not None else None
+        self.unsupported_auto_sources = tuple(unsupported_auto_sources)
 
 
 def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_seconds=None,
@@ -48,7 +59,6 @@ def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_second
     if set(order) != set(by_id) or len(set(order)) != len(order):
         raise ValueError("SYNC selection must retain every unique input")
     windows = {}
-    profiles = {identity: bass_profile(by_id[identity], ffmpeg=ffmpeg) for identity in order}
 
     def candidates(identity, count, native=False):
         key = identity, count, native
@@ -74,7 +84,7 @@ def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_second
     def _source_windows(row,count,native,sample_rate):
         grid = _grid(row, .75)
         if not grid[0] and not _local_validation_possible(row, grid):
-            raise RenderError(f"{row['id']}: compact SYNC requires a usable grid: {grid[1]}")
+            raise CompactRouteRefusal(f"{row['id']}: compact SYNC requires a usable grid: {grid[1]}", (row['id'],))
         choices = []
         beat_count = round(count * 4)
         indices = range(len(grid[2]) - beat_count) if native else range(len(grid[3]) - count)
@@ -93,6 +103,16 @@ def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_second
                 continue
         return choices
 
+    def automatic_candidates(identity, count):
+        # A stock geometry refusal is evidence about this source's window
+        # search only. Invalid arrays and unrelated service errors propagate.
+        try:
+            return candidates(identity, count)
+        except CompactRouteRefusal:
+            windows[(identity,count,False)] = []
+            return []
+
+    automatic_bars = (32, 16, 8)
     counts = []
     explicit = []
     natives = []
@@ -111,13 +131,28 @@ def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_second
                 raise ValueError('Invalid explicit overlap_bars')
         requested = native_beats / 4 if native_beats else edge.get('overlap_bars')
         preferred = requested or (16 if change > .20 else 32)
-        available = [preferred] if requested else [n for n in (40, 32, 16, 8) if n <= preferred]
-        chosen = next((n for n in available if candidates(a['id'], n, native_beats is not None) and candidates(b['id'], n, native_beats is not None)), None)
+        available = [preferred] if requested else [n for n in automatic_bars if n <= preferred]
+        if requested:
+            chosen = next((n for n in available if candidates(a['id'], n, native_beats is not None) and candidates(b['id'], n, native_beats is not None)), None)
+        else:
+            chosen = next((n for n in available if automatic_candidates(a['id'], n) and automatic_candidates(b['id'], n)), None)
         if chosen is None:
-            raise RenderError(f"{a['id']} → {b['id']}: no supported common SYNC window")
+            pair = (a['id'], b['id'])
+            # Only zero supported windows independently across *every* stock
+            # automatic overlap proves a source cannot be placed on any other
+            # auto edge. A pair alone, or a requested overlap, cannot do so.
+            unsupported = tuple(identity for identity in pair if not requested and
+                                not any(automatic_candidates(identity,n) for n in automatic_bars))
+            raise CompactRouteRefusal(f"{a['id']} → {b['id']}: no supported common SYNC window", unsupported or pair,
+                                      pair=pair, unsupported_auto_sources=unsupported)
         counts.append(chosen)
         explicit.append(requested is not None)
         natives.append(native_beats is not None)
+
+    # Bass measurement matters only when both sides support a stock window.
+    # Structural failures should not decode/measure an entire discarded plan.
+    profiles = {identity: bass_profile(by_id[identity], ffmpeg=ffmpeg) for identity in order}
+    bass = {identity: BassWindows(profile) for identity, profile in profiles.items()}
 
     from .playtime_policy import playback_intent
     intents={identity:playback_intent(by_id[identity]) if chapter_budget else None for identity in order}
@@ -159,15 +194,15 @@ def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_second
         if start_lock is not None:
             heads = [w for w in heads if abs(w[0] - start_lock) < 1 / sample_rate]
         elif position:
-            heads = [w for w in heads if support(profiles[identity], w[0] + .40 * (w[1] - w[0]), w[1]) >= .80
-                     and support(profiles[identity], w[0] + .48 * (w[1] - w[0]), w[0] + .70 * (w[1] - w[0])) >= .80
-                     and weak_gap(profiles[identity], w[0] + .48 * (w[1] - w[0]), w[0] + .70 * (w[1] - w[0])) <= .80]
+            heads = [w for w in heads if bass[identity].support(w[0] + .40 * (w[1] - w[0]), w[1]) >= .80
+                     and bass[identity].support(w[0] + .48 * (w[1] - w[0]), w[0] + .70 * (w[1] - w[0])) >= .80
+                     and bass[identity].weak_gap(w[0] + .48 * (w[1] - w[0]), w[0] + .70 * (w[1] - w[0])) <= .80]
         if end_lock is not None:
             tails = [w for w in tails if abs(w[1] - end_lock) < 1 / sample_rate]
         elif position < len(counts):
-            tails = [w for w in tails if support(profiles[identity], w[0], w[0] + .65 * (w[1] - w[0])) >= .80
-                     and support(profiles[identity], w[0] + .40 * (w[1] - w[0]), w[0] + .60 * (w[1] - w[0])) >= .80
-                     and weak_gap(profiles[identity], w[0] + .40 * (w[1] - w[0]), w[0] + .60 * (w[1] - w[0])) <= .80]
+            tails = [w for w in tails if bass[identity].support(w[0], w[0] + .65 * (w[1] - w[0])) >= .80
+                     and bass[identity].support(w[0] + .40 * (w[1] - w[0]), w[0] + .60 * (w[1] - w[0])) >= .80
+                     and bass[identity].weak_gap(w[0] + .40 * (w[1] - w[0]), w[0] + .60 * (w[1] - w[0])) <= .80]
         structure = row.get('structure', [])
         ts = np.array([s['time'] for s in structure])
         energy = np.array([s['energy'] for s in structure])
@@ -188,23 +223,45 @@ def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_second
         # The late-head bass gap is independent of every possible tail.
         # Cache once per head to avoid repeatedly scanning the same profile
         # in the Cartesian source-window search.
-        posthandoff_gaps = ({(w[0], w[1]): weak_gap(profiles[identity],
+        posthandoff_gaps = ({(w[0], w[1]): bass[identity].weak_gap(
                              w[0] + .55 * (w[1] - w[0]), w[1]) for w in heads}
                            if position and start_lock is None else {})
-        choices = []
+        # All pair scores use the same structure measurements. Map the source
+        # times to structure indices once, then retain the original arithmetic.
+        window_times = sorted({t for w in heads + tails for t in w[:2]})
+        structure_indices = dict(zip(window_times, np.searchsorted(ts, window_times)))
+        def core_energy(first, last):
+            left, right = structure_indices[first], structure_indices[last]
+            return float((cumulative[right] - cumulative[left]) / max(1, right-left))
+
+        head_terms = {tuple(w[:2]): (mean_between(activity_sum, *w[:2]), cue_scores.get(round(w[0], 4), 0))
+                      for w in heads}
+        tail_terms = {tuple(w[:2]): (mean_between(activity_sum, *w[:2]), cue_scores.get(round(w[1], 4), 0))
+                      for w in tails}
+        # Only the tails inside the original duration constraints can qualify.
+        # Keep the original iteration order and perform the full checks below.
+        tail_starts = [w[0] for w in tails]
+        sorted_tails = all(a <= b for a, b in zip(tail_starts, tail_starts[1:]))
+        maximum_body = min(maximum_solo_seconds + 1e-6, full_cap + 1e-6 - in_duration - out_duration)
+        rejected_sections = (excluded_sections or {}).get(identity, [])
+        if solo_budget:
+            rank = lambda c: (not low <= c[3] <= high, max(0., low-c[3], c[3]-high), c[0], c[1])
+        elif chapter_budget:
+            rank = lambda c: (not low <= c[7] <= high, max(0., low-c[7], c[7]-high), c[0], c[1])
+        else:
+            rank = lambda c: (c[0], c[1])
+        best, best_rank = None, None
         for head in heads:
-            for tail in tails:
+            eligible = tails
+            if sorted_tails:
+                # The margin avoids discarding floating-point boundary cases.
+                first = bisect_left(tail_starts, head[1] + minimum_solo_seconds - 1e-8)
+                last = bisect_right(tail_starts, head[1] + maximum_body + 1e-8)
+                eligible = tails[first:last]
+            for tail in eligible:
                 start, core_start, core_end, end = head[0], head[1], tail[0], tail[1]
                 if any(abs(start-a)<1/sample_rate and abs(end-b)<1/sample_rate
-                       for a,b in (excluded_sections or {}).get(identity, [])):
-                    continue
-                limits = (section_ranges or {}).get(identity, {})
-                if any(not low <= value <= high for value, (low,high) in
-                       ((start, limits.get('start', (-float('inf'),float('inf')))),
-                        (end, limits.get('end', (-float('inf'),float('inf')))))):
-                    continue
-                if any(all(abs(value-choice)>1/sample_rate for choice in limits.get(boundary+'_choices',[value]))
-                       for boundary,value in (('start',start),('end',end))):
+                       for a,b in rejected_sections):
                     continue
                 solo = core_end - core_start
                 if solo < minimum_solo_seconds or solo > maximum_solo_seconds + 1e-6:
@@ -223,9 +280,9 @@ def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_second
                 score = target_distance / 30 + 20 * max(0, minimum_play_seconds - budgeted)
                 scored_duration = solo if solo_budget else budgeted
                 score += 5 * max(0, low-scored_duration, scored_duration-high) / 30
-                score -= 4 * mean_between(cumulative, core_start, core_end)
-                score -= .5 * (cue_scores.get(round(start, 4), 0) + cue_scores.get(round(end, 4), 0))
-                score += .7 * (mean_between(activity_sum, start, core_start) + mean_between(activity_sum, core_end, end))
+                score -= 4 * core_energy(core_start, core_end)
+                score -= .5 * (head_terms[(start, core_start)][1] + tail_terms[(core_end, end)][1])
+                score += .7 * (head_terms[(start, core_start)][0] + tail_terms[(core_end, end)][0])
                 # After bass has transferred, a late intro break is no longer
                 # covered by the old deck. Prefer windows that avoid a sustained
                 # hole there; brief native fills remain permissible.
@@ -235,17 +292,11 @@ def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_second
                 # Avoid selecting only an intro when an energetic central core
                 # scores equally. This is not a claim of a known Cue ordinal.
                 score += .15 * abs((core_start + core_end) / 2 - duration / 2) / max(duration, 1)
-                choices.append((score, start, end, solo, played, head, tail, budgeted))
-        # An ordinary source with a supported 3-4 minute chapter must not be
-        # shortened merely because its energy/cue score is slightly better.
-        if solo_budget:
-            rank = lambda c: (not low <= c[3] <= high, max(0., low-c[3], c[3]-high), c[0], c[1])
-        elif chapter_budget:
-            rank = lambda c: (not low <= c[7] <= high,
-                              max(0., low-c[7], c[7]-high), c[0], c[1])
-        else:
-            rank = lambda c: (c[0], c[1])
-        selection_cache[cache_key] = min(choices, key=rank) if choices else None
+                choice = (score, start, end, solo, played, head, tail, budgeted)
+                choice_rank = rank(choice)
+                if best is None or choice_rank < best_rank:
+                    best, best_rank = choice, choice_rank
+        selection_cache[cache_key] = best
         return selection_cache[cache_key]
 
     # A source can support each overlap separately but not both and a useful
@@ -313,7 +364,7 @@ def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_second
                 continue
             if any(s is None for s in selections):
                 missing = [order[i] for i,s in enumerate(selections) if s is None]
-                raise RenderError(f"{', '.join(missing)}: locks/source/grid leave no compact section within the {maximum_play_seconds:g}s full playback maximum; review cues/grid instead of extending the track")
+                raise CompactRouteRefusal(f"{', '.join(missing)}: locks/source/grid leave no compact section within the {maximum_play_seconds:g}s full playback maximum; review cues/grid instead of extending the track", missing)
             break  # Keep the best evidence-supported short-source exception.
         _, edge_index, count = max(trials)
         counts[edge_index] = count
@@ -338,7 +389,7 @@ def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_second
             'minimum_play_seconds': minimum_play_seconds,
             'selection': 'energetic source core; CUE-DETR/structure candidates and valid beat/bar windows; no project timing',
             'head_local_evidence': head[3], 'tail_local_evidence': tail[3],
-            'incoming_posthandoff_weak_bass_maximum_seconds': weak_gap(profiles[identity], start + .55 * (head[1] - start), head[1]) if position else 0.,
+            'incoming_posthandoff_weak_bass_maximum_seconds': bass[identity].weak_gap(start + .55 * (head[1] - start), head[1]) if position else 0.,
             'locked_start': (result['edges'][position - 1].get('cue_locks') or {}).get('incoming_start_seconds') is not None if position else False,
             'locked_end': (result['edges'][position].get('cue_locks') or {}).get('outgoing_end_seconds') is not None if position < len(result['edges']) else False,
             'duration_exception': not play_low <= budgeted <= play_high,

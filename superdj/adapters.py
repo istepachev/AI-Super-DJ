@@ -1,5 +1,6 @@
 """Pinned, separately installed upstream processors; no vendored source."""
 from __future__ import annotations
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -101,6 +102,9 @@ def _worker(job: dict) -> dict:
                 target_lufs=job['target_lufs'],ceiling_db=job['ceiling_db'],
                 limiter_lookahead_ms=job.get('limiter_lookahead_ms',5.),
                 bypass_highpass=job.get('bypass_highpass',False),
+                replay_pcm=job['memory'].get('replayed_exact_stages', False),
+                compressed_pcm=job['memory'].get('compressed_private_master', False),
+                maximum_master_bytes=job['memory'].get('maximum_master_bytes'),
                 block=job['memory']['block_frames'],scratch=job.get('scratch'),
                 # Sequential file windows avoid I/O/thread overhead measured
                 # in the bounded path; the in-memory adapter keeps its pool.
@@ -184,18 +188,32 @@ def prepare_tracks(records, work_dir, *, audamcp, ffmpeg="ffmpeg", git="git", no
             noise_profiles=noise_profiles, progress=progress, sample_rate=sample_rate)
     checkout = checkout_info(audamcp, 'audamcp', git)
     def one(record):
-        from .audio import ffmpeg_executable
+        from .audio import decoded_scope, ffmpeg_executable
         track_id = record['id']
         dependencies = {'source': record['path'], 'stems': record.get('vocal_stem'), 'checkout': checkout,
             'rate': sample_rate, 'decoder': ffmpeg_executable(ffmpeg),
             'noise': (noise_profiles or {}).get(track_id)}
         def produce():
-            return _prepare_tracks_uncached([record], work_dir, audamcp=audamcp, ffmpeg=ffmpeg, git=git,
-                noise_profiles=noise_profiles, progress=progress, sample_rate=sample_rate)[track_id]
+            with decoded_scope():
+                return _prepare_tracks_uncached([record], work_dir, audamcp=audamcp, ffmpeg=ffmpeg, git=git,
+                    noise_profiles=noise_profiles, progress=progress, sample_rate=sample_rate)[track_id]
         result = cached('preparation', dependencies, produce, Path(work_dir) / 'prepared')
         result['provenance']['original'] = record['path']
         return track_id, result
     return dict(session.cpu_map(one, records))
+
+
+@contextmanager
+def single_preparation(record, directory, *, audamcp, ffmpeg, ffprobe, git, noise_profiles, sample_rate):
+    """Keep preparation PCM only while this full deck is built."""
+    from tempfile import TemporaryDirectory
+
+    with TemporaryDirectory(prefix='prepare-deck-', dir=directory) as work:
+        values = _prepare_tracks_uncached([record], work, audamcp=audamcp, ffmpeg=ffmpeg, git=git,
+            noise_profiles=noise_profiles, progress=lambda message: print(message, flush=True),
+            sample_rate=sample_rate)
+        measure_prepared([record], values, work, ffmpeg=ffmpeg, ffprobe=ffprobe)
+        yield values[record['id']]
 
 
 def _prepare_tracks_uncached(records: list[dict], work_dir: str | Path, *, audamcp: str | Path, ffmpeg="ffmpeg", git="git", noise_profiles=None, progress=print,
@@ -239,7 +257,7 @@ def _prepare_tracks_uncached(records: list[dict], work_dir: str | Path, *, audam
 
 
 def master_set(input_path, output_path, work_dir, *, bitwize, git="git", target_lufs=-14.0, ceiling_db=-1.5,
-               limiter_lookahead_ms=5.0, bypass_highpass=False):
+               limiter_lookahead_ms=5.0, bypass_highpass=False,replay_pcm=False,compressed_pcm=False):
     if type(bypass_highpass) is not bool:
         raise ValueError('bypass_highpass must be an explicit boolean')
     from .execution import current
@@ -250,27 +268,31 @@ def master_set(input_path, output_path, work_dir, *, bitwize, git="git", target_
     # Release their actual allocations before choosing the mastering strategy.
     if session: session.release_workers()
     info=sf.info(input_path)
-    memory=admit_master(info.frames,info.samplerate,info.channels)
+    memory=admit_master(info.frames,info.samplerate,info.channels,
+                        bypass_highpass=bypass_highpass,replay_pcm=replay_pcm,compressed_pcm=compressed_pcm)
     if bypass_highpass and memory['mode']!='bounded':
         raise ValueError('Explicit highpass bypass is supported by the bounded master only')
     scratch=session.work if session else Path(work_dir)
     _,scratch_volume,free=_disk(scratch)
     _,output_volume,output_free=_disk(Path(output_path).parent)
     required=memory['temporary_pcm_bytes_estimate']
-    output_bytes=info.frames*info.channels*3+GIB
-    if scratch_volume==output_volume:
+    output_bytes=memory['maximum_master_bytes'] if compressed_pcm else info.frames*info.channels*3+GIB
+    if scratch_volume==output_volume and not replay_pcm:
         required+=output_bytes
-    elif output_free<output_bytes:
+    elif scratch_volume!=output_volume and output_free<output_bytes:
         raise OSError('Insufficient output disk space for the complete master')
     if free<required:
         raise OSError('Insufficient temporary disk space for the bounded complete master')
     if session: session.metrics['master_admission']=memory
-    return run_worker({"action": "master", "checkout": checkout_info(bitwize, "bitwize", git),
+    result = run_worker({"action": "master", "checkout": checkout_info(bitwize, "bitwize", git),
                        "input": str(input_path), "output": str(output_path), "target_lufs": target_lufs,
                        "ceiling_db": ceiling_db, "limiter_lookahead_ms": limiter_lookahead_ms,
                        "bypass_highpass": bypass_highpass,
                        'memory':memory,'scratch':str(scratch),
                        'cpu_jobs':session.cpu_jobs if session else 1}, work_dir, "master")
+    if session and compressed_pcm:
+        session.check_storage()
+    return result
 
 
 def measure_prepared(records, prepared, work_dir, *, ffmpeg='ffmpeg', ffprobe='ffprobe'):

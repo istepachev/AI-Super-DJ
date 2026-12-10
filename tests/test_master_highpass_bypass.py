@@ -99,7 +99,7 @@ def test_adapter_propagates_bypass_and_refuses_unsupported_upstream_mode(tmp_pat
     source = tmp_path / "premix.wav"
     sf.write(source, np.zeros((8000, 2)), 8000, subtype="FLOAT")
     policy = dict(mode="bounded", temporary_pcm_bytes_estimate=0)
-    monkeypatch.setattr(resources, "admit_master", lambda *args: policy)
+    monkeypatch.setattr(resources, "admit_master", lambda *args, **kwargs: policy)
     monkeypatch.setattr(resources, "_disk",
                         lambda path: (tmp_path, "same", 1000 * 1024**3))
     monkeypatch.setattr(adapters, "checkout_info", lambda *args: {})

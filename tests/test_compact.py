@@ -15,6 +15,17 @@ from superdj.rhythm import support
 from test_new_workflow import record
 
 
+def test_indexed_bass_windows_preserve_measurements_and_partial_beats():
+    from superdj.rhythm import BassWindows, weak_gap
+    rows = [{'time': 0.5*i, 'end': 0.5*i+0.5,
+             'bass_dbfs': -40.0 if i%7 in (2, 3) else -15.0} for i in range(600)]
+    for measurements in (rows, list(reversed(rows))):
+        profile = {'executed': True, 'reference_dbfs': -15., 'threshold_dbfs': -31., 'rows': measurements}
+        index = BassWindows(profile)
+        for start, end in [(-1., 0.), (0., .5), (.31, 100.17), (1.1, 1.5), (21.5, 23.),
+                           (299., 300.), (300., 400.), (40., 40.), (40., 39.)]:
+            assert index.support(start, end) == support(profile, start, end)
+            assert index.weak_gap(start, end) == weak_gap(profile, start, end)
 def test_full_playback_budget_includes_both_long_overlaps():
     records = [record('a', 480), record('b', 450), record('c', 480)]
     for row in records:
@@ -73,6 +84,26 @@ def test_explicit_review_is_not_silently_replaced_with_sync():
     plan['edges'][0]['transition_policy'] = 'review'
     with pytest.raises(ValueError, match='cannot be overwritten'):
         arrange_sync(plan, rows)
+
+
+def test_auto_window_exhaustion_proves_only_the_unsupported_source(monkeypatch):
+    from superdj.compact import CompactRouteRefusal
+    rows = [record('a', 420), record('b', 420)]
+    # This reviewed grid has real bar endpoints but every native beat interval
+    # contradicts the declared BPM beyond the existing stock tolerance.
+    beats=np.arange(.25,420.,.65)
+    rows[1]['beats']=beats.tolist();rows[1]['downbeats']=beats[::4].tolist()
+    plan=plan_tracks(rows,mode='fixed')
+    monkeypatch.setattr('superdj.compact.bass_profile',lambda *_a,**_k:pytest.fail('structural refusal must precede bass scanning'))
+    with pytest.raises(CompactRouteRefusal) as failure:
+        arrange_sync(plan,rows)
+    assert failure.value.pair==('a','b')
+    assert failure.value.unsupported_auto_sources==('b',)
+    assert failure.value.source_ids==('b',)
+    plan['edges'][0]['overlap_bars']=32
+    with pytest.raises(CompactRouteRefusal) as explicit:
+        arrange_sync(plan,rows)
+    assert not explicit.value.unsupported_auto_sources
 
 
 def test_explicit_long_overlaps_never_expand_full_playback_past_five_minutes():

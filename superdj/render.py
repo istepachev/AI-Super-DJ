@@ -360,17 +360,22 @@ def _warp_anchors(record: Mapping[str, Any], *, trim_start: float,
     def overlap(window: _Window, base: float, role: str) -> None:
         if window.clock:
             from .sync import deck_controls
-            sources, outputs = deck_controls(window.times, window.clock, sample_rate)
+            # Place the shared clock on the deck's integer sample lattice once.
+            # Rounding individual beat times after adding a fractional origin
+            # can move alternate controls by a sample at half-frame ties.
+            origin_frame = round(base * sample_rate)
+            sources, outputs = deck_controls(window.times, window.clock, sample_rate,
+                                             origin_frame=origin_frame)
             for source_time, output_time in zip(sources, outputs):
-                add(float(source_time - trim_start), base + float(output_time), role + "_sync_control")
-            beat_outputs = np.asarray(window.clock["beat_output_frames"]) / sample_rate
+                add(float(source_time - trim_start), float(output_time), role + "_sync_control")
+            beat_outputs = (origin_frame + np.asarray(window.clock["beat_output_frames"])) / sample_rate
         else:
-            beat_outputs = np.linspace(0, window.frames / sample_rate, len(window.times))
+            beat_outputs = base + np.linspace(0, window.frames / sample_rate, len(window.times))
             for source_time, output_time in zip(window.times, beat_outputs):
-                add(float(source_time - trim_start), base + float(output_time), role + "_beat")
+                add(float(source_time - trim_start), float(output_time), role + "_beat")
         for index, (source_time, output_time) in enumerate(zip(window.times, beat_outputs)):
             beat_maps[role].append({"beat": index, "source_seconds": float(source_time),
-                                    "output_seconds": base + float(output_time)})
+                                    "output_seconds": float(output_time)})
 
     if head:
         prefix = float(head.times[0] - trim_start)
@@ -707,6 +712,8 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
                 max_gain_db: float = 4.0, bass_hz: float = 180.0,
                 allow_native_attack_preservation: bool = False,
                 allow_pitch_changing_residual: bool = False,
+                rolling_storage: bool = False,
+                prepare_on_demand: Callable | None = None,
                 progress: Callable[[str], None] | None = None) -> dict[str, Any]:
     """Render a fixed or automatic order to stereo FLOAT WAV, without mastering.
 
@@ -1059,7 +1066,8 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
     render_local_values = locals().copy()
     render_controls = {name: locals_value for name, locals_value in render_local_values.items()
         if name in inspect.signature(render_plan).parameters and name not in
-        {'plan', 'records', 'prepared_files', 'output_path', 'work_dir', 'progress'}}
+        {'plan', 'records', 'prepared_files', 'output_path', 'work_dir', 'progress',
+         'prepare_on_demand', 'rolling_storage'}}
     from .audio import ffmpeg_executable
     import shutil
     render_controls['allow_supported_native_clock_recovery']=bool(plan.get('allow_supported_native_clock_recovery',True))
@@ -1068,7 +1076,10 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
     overlap_files = []
     from copy import deepcopy
     transition_inputs = deepcopy(transitions)
-    def prepare_clip(position, identity):
+    from .audio import decoded_scope
+
+    @decoded_scope()
+    def prepare_clip(position, identity, live_prepared=None):
         from copy import deepcopy
         transitions = deepcopy(transition_inputs)
         warnings = []
@@ -1080,7 +1091,8 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
         track_profile=record.get('rubberband_profile_override')
         engine_args=backend_arguments(track_engine,track_profile)
         source_path = Path(record["path"])
-        prepared = prepared_files.get(identity, prepared_files.get(str(source_path), str(source_path)))
+        prepared = (live_prepared if live_prepared is not None else
+                    prepared_files.get(identity, prepared_files.get(str(source_path), str(source_path))))
         preparation = prepared.get("provenance", {}) if isinstance(prepared, Mapping) else {}
         prepared_path = Path(prepared["path"] if isinstance(prepared, Mapping) else prepared).expanduser().resolve()
         if not prepared_path.is_file():
@@ -1161,10 +1173,15 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
                     drum_path=prepared.get('drum_path') if isinstance(prepared,Mapping) else None
                     if drum_path or not (preparation or {}).get('processors'):
                         kick_evidence={role:{'path':drum_path or stem['drums_path'],'source_start_seconds':stem.get('drum_source_start_seconds',0.)} for role in ('head','tail')}
+                from .native_onset_grid import source_control_evidence
+                kick_evidence=source_control_evidence(record,kick_evidence,ffmpeg=ffmpeg)
                 from .timing_safety import SourceWindowFailure
                 from .render_index import indexed_source_call
-                try:indexed_source_call('source_controls',refine_with_native_clock_recovery,clip_input,warp,sample_rate,kick_evidence,
-                    enabled=render_controls['allow_supported_native_clock_recovery'])
+                from .attack_references import retain_mixture_references
+                try:
+                    indexed_source_call('source_controls',refine_with_native_clock_recovery,clip_input,warp,sample_rate,kick_evidence,
+                        enabled=render_controls['allow_supported_native_clock_recovery'])
+                    indexed_source_call('source_references',retain_mixture_references,clip_input,warp,sample_rate)
                 except SourceWindowFailure as error:
                     # Reject measured source impossibility before the first
                     # expensive stretch. Only this explicit failure type may
@@ -1182,39 +1199,44 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
                         'stage':'source-only timing preflight','failed_role':role,
                         'failed_track':identity,'source_timing_evidence':error.evidence,
                         'stretch_not_started':True,'timing_gate_relaxed':False}) from error
-                from .attack_references import retain_mixture_references
-                indexed_source_call('source_references',retain_mixture_references,clip_input,warp,sample_rate)
             map_path.write_text("".join(f"{item['source_frame']} {item['output_frame']}\n" for item in warp["anchors"]), encoding="ascii")
             ratio = warp["output_frames"] / source_frames
             warp['rubberband_engine']=track_engine
             warp['rubberband_options']=list(engine_args)
-            _run([rubberband, *engine_args, "--centre-focus", "--ignore-clipping", "--quiet",
-                  "--time", f"{ratio:.12f}", "--timemap", map_path.name,
-                  clip_input.name, clip_output.name], cwd=directory)
-            warped_info = sf.info(clip_output)
-            if warped_info.subtype not in {"FLOAT", "DOUBLE"}:
-                raise RenderError("Rubber Band did not preserve floating-point PCM")
-            difference = warped_info.frames - warp["output_frames"]
-            if abs(difference) > 128:
-                raise RenderError(f"Rubber Band duration differs from the declared map by {difference} frames")
-            if difference:
-                fixed = directory / f"track-{position + 1:02d}-exact.wav"
-                with sf.SoundFile(clip_output) as original, sf.SoundFile(fixed, "w", samplerate=sample_rate,
-                                                                       channels=2, subtype="FLOAT") as dest:
-                    _copy_region(original, dest, min(warp["output_frames"], warped_info.frames))
-                    if difference < 0:
-                        dest.write(np.zeros((-difference, 2), dtype=np.float32))
-                fixed.replace(clip_output)
+
+            def stretch_clip():
+                _run([rubberband, *engine_args, "--centre-focus", "--ignore-clipping", "--quiet",
+                      "--time", f"{ratio:.12f}", "--timemap", map_path.name,
+                      clip_input.name, clip_output.name], cwd=directory)
+                warped_info = sf.info(clip_output)
+                if warped_info.subtype not in {"FLOAT", "DOUBLE"}:
+                    raise RenderError("Rubber Band did not preserve floating-point PCM")
+                difference = warped_info.frames - warp["output_frames"]
+                if abs(difference) > 128:
+                    raise RenderError(f"Rubber Band duration differs from the declared map by {difference} frames")
+                if difference:
+                    fixed = directory / f"track-{position + 1:02d}-exact.wav"
+                    with sf.SoundFile(clip_output) as original, sf.SoundFile(fixed, "w", samplerate=sample_rate,
+                                                                           channels=2, subtype="FLOAT") as dest:
+                        _copy_region(original, dest, min(warp["output_frames"], warped_info.frames))
+                        if difference < 0:
+                            dest.write(np.zeros((-difference, 2), dtype=np.float32))
+                    fixed.replace(clip_output)
+
+            stretch_clip()
             if (head[identity] and head[identity].clock) or (tail[identity] and tail[identity].clock):
                 from .sync import transient_drift, compensate_backend_drift
                 from .render_index import indexed_compensate
                 from .kick_grid import rendered_attack_audit
                 from .correction_screen import CorrectionScreen
+                from .attack_candidate import (native_candidate_state,native_candidate_rank,
+                    native_search_action,backend_map_signature,observation_key,pcm_front_error,improves_pcm_fronts)
                 from copy import deepcopy
                 import shutil
                 audits = []
                 use_kicks=any(r['events'] for r in warp.get('source_kick_alignment',{}).values())
                 best=None;best_file=directory/f'track-{position+1:02d}-acoustic-best.wav'
+                candidate_history=[];audited_maps=set();coverage_backtracked=False;accepted_current=False
                 correction_screen=CorrectionScreen()
                 correction_screen.rendered(warp,clip_output)
                 def rerender():
@@ -1223,11 +1245,7 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
                     if correction_screen.reuse(warp,clip_output):
                         if current():current().count('acoustic_duplicate_maps_skipped')
                         return
-                    _run([rubberband, *engine_args, '--centre-focus', '--ignore-clipping', '--quiet',
-                          '--time', f'{ratio:.12f}', '--timemap', map_path.name,
-                          clip_input.name, clip_output.name], cwd=directory)
-                    if sf.info(clip_output).frames != warp['output_frames']:
-                        raise RenderError('Compensated SYNC render did not retain its exact declared duration')
+                    stretch_clip()
                     correction_screen.rendered(warp,clip_output)
                     if current():current().count('acoustic_rerender_attempts')
                 for attempt in range(10):
@@ -1241,11 +1259,25 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
                     audit = rendered_attack_audit(clip_output,warp,sample_rate) if use_kicks else transient_drift(clip_input, clip_output, warp, sample_rate)
                     audits.append(audit)
                     from .execution import current
-                    maximum = audit["maximum_measured_drift_seconds"]
-                    if maximum is not None and (best is None or maximum<best[0]):
-                        best=(maximum,deepcopy(warp),deepcopy(audit));shutil.copy2(clip_output,best_file)
-                        correction_screen.saved_best(warp,best_file)
-                    if attempt == 1 and current() and maximum is not None and maximum > .003:
+                    state=native_candidate_state(warp,audit);rank=native_candidate_rank(state)
+                    maximum=state['maximum_measured_drift_seconds']
+                    audited_maps.add(backend_map_signature(warp))
+                    best_changed=rank is not None and (best is None or rank<best[0])
+                    if best_changed:
+                        best=(rank,deepcopy(warp),deepcopy(audit),deepcopy(state))
+                        if state['native_candidate_eligible']:
+                            # The passing candidate is already the actual
+                            # current file; no next map will alter it. Avoid
+                            # two full-clip copies before the final re-audit.
+                            accepted_current=True
+                        else:
+                            shutil.copy2(clip_output,best_file)
+                            correction_screen.saved_best(warp,best_file)
+                    decision={'attempt':attempt+1,'coverage':state,'rank':list(rank)if rank is not None else None,
+                              'best_changed':bool(best_changed)}
+                    candidate_history.append(decision)
+                    if (attempt == 1 and current() and state['coverage_complete'] and maximum is not None
+                            and not state['timing_passed'] and not state['independent_body_timing_conflict_only']):
                         from .acoustic_preview import screen_correction
                         auditor = (lambda source, output, mapping, rate: rendered_attack_audit(output, mapping, rate)) if use_kicks else transient_drift
                         try:
@@ -1262,32 +1294,67 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
                             warp = candidate
                             rerender()
                             full_audit = auditor(clip_input, clip_output, warp, sample_rate)
-                            full_maximum = full_audit['maximum_measured_drift_seconds']
-                            covered = lambda evidence: {(p['role'], p['beat'], p.get('view')) for p in evidence['measured']}
-                            if (full_maximum is not None and full_maximum <= .003
+                            full_state=native_candidate_state(warp,full_audit)
+                            full_rank=native_candidate_rank(full_state)
+                            audited_maps.add(backend_map_signature(warp))
+                            covered = lambda evidence: {observation_key(p) for p in evidence['measured']}
+                            if (full_state['native_candidate_eligible']
                                     and set().union(*(covered(previous) for previous in audits)) <= covered(full_audit)):
                                 audits.append(full_audit)
-                                best=(full_maximum,deepcopy(warp),deepcopy(full_audit))
-                                shutil.copy2(clip_output,best_file)
-                                correction_screen.saved_best(warp,best_file)
+                                best=(full_rank,deepcopy(warp),deepcopy(full_audit),deepcopy(full_state))
+                                accepted_current=True
+                                decision['preview_full_confirmation']=full_state
+                                decision['action']='accepted_full_preview_with_complete_native_identity'
                                 current().count('acoustic_preview_confirmed')
                                 screen_file.unlink()
                                 break
                             current().count('acoustic_preview_fallbacks')
+                            decision['refused_preview_full_confirmation']=full_state
                             warp=screen_start;screen_file.replace(clip_output)
                             correction_screen.rendered(warp,clip_output)
-                    if maximum is None or maximum <= .003 or attempt == 9:
+                    action=native_search_action(state,best[3]if best else None,coverage_backtracked=coverage_backtracked)
+                    decision['action']=action
+                    if action=='accept_for_final_native_reaudit' or action.startswith('stop_'):
+                        # A finite missing mandatory identity is not a request
+                        # for more timing-map edits. Ordinary recovery may try
+                        # its existing pitch-preserving transient profile or
+                        # a distinct supported native phrase afterwards.
                         break
+                    if attempt==9:
+                        decision['action']='bounded_timing_search_exhausted';break
+                    if action=='restore_complete_coverage_once_and_damp':
+                        warp=deepcopy(best[1]);audit=deepcopy(best[2]);state=deepcopy(best[3]);coverage_backtracked=True
+                        shutil.copy2(best_file,clip_output);correction_screen.rendered(warp,clip_output)
+                        decision['restored_complete_coverage_rank']=list(best[0])
                     # The backend can switch a transient's alignment at a
                     # detector threshold. Damped follow-ups prevent oscillation.
-                    strength=1.0 if attempt<2 else .5
+                    strength=.5 if coverage_backtracked else 1.0 if attempt<2 else .5
+                    base_warp=deepcopy(warp);proposal=None
                     for fraction in (1.,.5,.25,.125):
                         try:
-                            indexed_compensate(compensate_backend_drift,warp,audit,sample_rate,strength=strength*fraction)
+                            # Cheap exact map screening before spending a
+                            # bounded indexed correction reservation or DSP.
+                            trial=deepcopy(base_warp)
+                            compensate_backend_drift(trial,audit,sample_rate,strength=strength*fraction)
+                            if backend_map_signature(trial) in audited_maps:
+                                if current():current().count('acoustic_duplicate_proposed_maps_skipped')
+                                continue
+                            admitted=deepcopy(base_warp)
+                            indexed_compensate(compensate_backend_drift,admitted,audit,sample_rate,strength=strength*fraction)
+                            if backend_map_signature(admitted)!=backend_map_signature(trial):
+                                raise RuntimeError('Acoustic compensation map changed after exact screening')
+                            proposal=admitted
+                            decision['correction_strength']=strength*fraction
                             break
                         except ValueError as error:
-                            warp.setdefault('acoustic_correction_rejections',[]).append(str(error))
-                    else:break
+                            base_warp.setdefault('acoustic_correction_rejections',[]).append(str(error))
+                            if 'budget exhausted' in str(error):break
+                    if proposal is None:
+                        warp=base_warp
+                        decision['action']='stop_no_new_safe_timing_map'
+                        decision['no_new_safe_timing_map']=True
+                        break
+                    warp=proposal
                     rerender()
                 if best is None:
                     best_file.unlink(missing_ok=True)
@@ -1297,8 +1364,55 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
                     roles=[role for role in ('head','tail') if warp.get('input_output_beat_mapping',{}).get(role)]
                     raise SourceWindowError(identity,roles,
                         'acoustic attack alignment unresolved; select a supported window or provide percussion evidence',
-                        {'final_attack':audits[-1] if audits else {},'warp':warp})
-                warp=best[1];shutil.copy2(best_file,clip_output);best_file.unlink()
+                        {'final_attack':audits[-1] if audits else {},'warp':warp,'acoustic_candidate_search':candidate_history})
+                warp=best[1]
+                if not accepted_current:shutil.copy2(best_file,clip_output)
+                best_file.unlink(missing_ok=True)
+                precision = None
+                if (use_kicks and accepted_current and current() and not warp.get('native_attack_preservation')
+                        and any(pcm_front_error(point) for point in best[2]['measured'])):
+                    from .storage_budget import StorageLimitError
+
+                    proposal = deepcopy(warp)
+                    try:
+                        compensate_backend_drift(proposal,best[2],sample_rate,refine_samples=True)
+                        if backend_map_signature(proposal) not in audited_maps:
+                            current().work_budget.check(additional=2*clip_output.stat().st_size)
+                            proposal = deepcopy(warp)
+                            indexed_compensate(compensate_backend_drift,proposal,best[2],sample_rate,refine_samples=True)
+                        else:
+                            proposal = None
+                    except (ValueError, StorageLimitError) as error:
+                        precision = {'accepted':False,'reason':str(error)}
+                        proposal = None
+                    if proposal is not None:
+                        previous_warp = warp
+                        shutil.copy2(clip_output,best_file)
+                        accepted_precision = False
+                        try:
+                            warp = proposal
+                            rerender()
+                            checked = rendered_attack_audit(clip_output,warp,sample_rate)
+                            audits.append(checked)
+                            accepted_precision = improves_pcm_fronts(warp,best[2],checked)
+                            if accepted_precision:
+                                state = native_candidate_state(warp,checked)
+                                best = (native_candidate_rank(state),warp,checked,state)
+                            precision = {'accepted':accepted_precision,
+                                         'full_pcm_reaudited':True}
+                        finally:
+                            if accepted_precision:
+                                best_file.unlink()
+                            else:
+                                best_file.replace(clip_output)
+                                warp = previous_warp
+                                correction_screen.rendered(warp,clip_output)
+                warp['acoustic_candidate_search']={'mandatory_native_coverage_ranked_first':True,
+                    'existing_maximum_drift_tolerance_seconds':.003,'decisions':candidate_history,
+                    'selected_rank':list(best[0]),'selected_coverage':best[3],
+                    'coverage_backtracked_once':coverage_backtracked,
+                    'selected_current_pcm_without_duplicate_full_clip_copies':accepted_current}
+                if precision is not None:warp['acoustic_candidate_search']['sample_precision_trial']=precision
                 if use_kicks:
                     from .kick_grid import finalize_attack_timing,preserve_rendered_attacks
                     from .source_observability import required_bass_views
@@ -1316,10 +1430,12 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
                     from .integrity import _timing_limit_exceeded
                     clock_scale=max((abs(e['expected_seconds'])for e in final_attack['measured']),default=warp['output_frames']/sample_rate)
                     protection_roles=[role for role,r in warp.get('source_kick_alignment',{}).items()
-                        if len(r['events'])>=8 and (sum(e['role']==role for e in final_attack['measured'])<8
+                        if len(r['events'])>=8 and (sum(e['role']==role and not e.get('witness_only') and e.get('view')!='pcm_initial_front' for e in final_attack['measured'])<8
                         or _timing_limit_exceeded(max((abs(e['delay_seconds']) for e in final_attack['measured'] if e['role']==role),default=0),.003,reference_seconds=clock_scale)
                         or set(r.get('native_mixture_reference',{}).get('initial_front_required_beats',[]))-
                            {e['beat'] for e in final_attack['measured'] if e['role']==role and e.get('view')=='initial_front'}
+                        or set(r.get('native_mixture_reference',{}).get('canonical_primary_required_beats',[]))-
+                           {e['beat'] for e in final_attack['measured'] if e['role']==role and e.get('view')=='primary'}
                         or required_bass_views(r)['mixture']-
                            {e['beat'] for e in final_attack['measured'] if e['role']==role and e.get('view')=='bass_body'}
                         or required_bass_views(r)['estimate']-
@@ -1332,6 +1448,21 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
                         preserve_rendered_attacks(clip_output,prepared_path,warp,sample_rate,gain=gain,roles=protection_roles)
                         warp['native_attack_preservation']['roles']=protection_roles
                         final_attack=rendered_attack_audit(clip_output,warp,sample_rate)
+                    if allow_native_attack_preservation:
+                        from .native_body_preservation import preserve_measured_bass_bodies
+
+                        repairs = preserve_measured_bass_bodies(clip_output, prepared_path, warp, sample_rate,
+                                                              gain, final_attack)
+                        if repairs:
+                            warp['reviewed_native_body_repairs'] = repairs
+                            final_attack = rendered_attack_audit(clip_output, warp, sample_rate)
+                    final_state=native_candidate_state(warp,final_attack)
+                    if not final_state['coverage_complete']:
+                        missing_roles=[role for role,row in final_state['roles'].items()
+                            if row['missing_required_views']or row['minimum_view_shortfall']]
+                        raise SourceWindowError(identity,missing_roles,
+                            'native attack identity coverage remains unresolved after actual re-audit',
+                            {'final_attack':final_attack,'warp':warp,'native_coverage':final_state})
                 else:final_attack=best[2]
                 if final_attack['maximum_measured_drift_seconds'] is None or (use_kicks and _timing_limit_exceeded(final_attack['maximum_measured_drift_seconds'],.003,reference_seconds=clock_scale)) or (not use_kicks and final_attack['maximum_measured_drift_seconds']>.003):
                     roles=[role for role in ('head','tail') if warp.get('input_output_beat_mapping',{}).get(role)]
@@ -1435,6 +1566,7 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
         incoming = transition['overlap_frames']
         if not incoming:
             return None
+        @decoded_scope()
         @derived_scope()
         def produce():
             nonlocal transition
@@ -1650,7 +1782,7 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
         uses_drums = (transition['mode'] == 'beatmapped_bass_swap' and
                       (needs_handoff(clips[position-1].get('warp'), clip.get('warp'), style=plan.get('style','default'))
                        or transition.get('tempo_technique') == 'shared_phase_sync'))
-        value = cached('overlap', {'outgoing': clips[position-1], 'incoming': clip,
+        value = produce() if rolling_storage else cached('overlap', {'outgoing': clips[position-1], 'incoming': clip,
             'transition': transition, 'style': plan.get('style', 'default'), 'bass_hz': bass_hz,
             'sample_rate': sample_rate, 'decoder': render_controls['ffmpeg'],
             'allow_pitch_changing_residual':allow_pitch_changing_residual,
@@ -1671,7 +1803,15 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
             'previous': {k:v for k,v in transition_inputs[position-1].items() if k!='difficult_transition'} if position else None,
             'next': {k:v for k,v in transition_inputs[position].items() if k!='difficult_transition'} if position < len(transitions) else None, 'controls': render_controls}
         try:
-            return position, identity, cached('clip', dependencies, lambda: prepare_clip(position, identity), directory)
+            if rolling_storage and prepare_on_demand and identity not in prepared_files:
+                with prepare_on_demand(by_id[identity], directory) as live:
+                    result = prepare_clip(position, identity, live)
+                    result['clip']['rolling_preparation'] = live
+            elif rolling_storage:
+                result = prepare_clip(position, identity)
+            else:
+                result = cached('clip', dependencies, lambda: prepare_clip(position, identity), directory)
+            return position, identity, result
         except RenderError as error:
             if not transitions:
                 raise
@@ -1685,9 +1825,15 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
 
     from contextlib import closing, nullcontext
     from .execution import current
+    from .rolling_premix import RollingPremix, append_chapter
+    temporary = output.with_name(output.stem + ".partial.wav")
     session = current()
-    rendered = session.cpu_imap(render_one, enumerate(order)) if session else map(render_one, enumerate(order))
-    with closing(rendered) if session else nullcontext(rendered) as results:
+    if rolling_storage and session and session.persistent:
+        raise ValueError('Rolling storage requires the persistent audio cache to be off')
+    assembler = RollingPremix(temporary, directory, sample_rate, session, _copy_region) if rolling_storage else nullcontext()
+    concurrent = session is not None and not rolling_storage
+    rendered = session.cpu_imap(render_one, enumerate(order)) if concurrent else map(render_one, enumerate(order))
+    with assembler as rolling, closing(rendered) if concurrent else nullcontext(rendered) as results:
         for position, identity, result in results:
             warnings.extend(result['warnings'])
             clip = result['clip']
@@ -1715,92 +1861,41 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
                         raise
                     edge = transitions[position-1]
                     raise TransitionFailure(edge['from'],edge['to'],str(error),getattr(error,'evidence',{})) from error
-    from .kick_grid import validate_overlap_attacks
+            if rolling and position:
+                prior = position - 1
+                rolling.append(prior, clips[prior], sections.get(clips[prior]['id']) or {},
+                               transitions[prior-1] if prior else None,
+                               transitions[prior]['overlap_frames'], overlap_files[prior-1] if prior else None)
+        from .kick_grid import validate_overlap_attacks
+        try:
+            validate_overlap_attacks(clips, transitions)
+        except ValueError as error:
+            raise RenderError(str(error)) from error
+        if rolling:
+            last = len(clips) - 1
+            rolling.append(last, clips[last], sections.get(clips[last]['id']) or {},
+                           transitions[last-1] if last else None, 0,
+                           overlap_files[last-1] if last else None)
+        elif temporary.exists():
+            raise FileExistsError(temporary)
+
     try:
-        validate_overlap_attacks(clips,transitions)
-    except ValueError as error:
-        raise RenderError(str(error)) from error
-    # Check actual timed PCM, including both overlaps. A legacy solo-only
-    # plan must not bypass the ordinary five-minute full playback maximum.
-    for clip in clips:
-        _validate_playback_budget(clip, sections.get(clip['id']) or {}, sample_rate)
-    temporary = output.with_name(output.stem + ".partial.wav")
-    if temporary.exists():
-        raise FileExistsError(temporary)
-    cursor = 0
-    previous_tail: np.ndarray | None = None
-    previous_vocal: np.ndarray | None = None
-    try:
-        predicted_frames = sum(c['output_frames'] for c in clips) - sum(t['overlap_frames'] for t in transitions)
-        container = "RF64" if predicted_frames * 8 + 4096 >= 2**32 else "WAV"
-        from .integrity import WitnessWriter
-        with sf.SoundFile(temporary, "w", samplerate=sample_rate, channels=2, subtype="FLOAT", format=container) as written:
-            dest=WitnessWriter(written)
-            for position, clip in enumerate(clips):
-                incoming = transitions[position - 1]["overlap_frames"] if position else 0
-                outgoing = transitions[position]["overlap_frames"] if position < len(transitions) else 0
-                if incoming + outgoing >= clip["output_frames"]:
-                    raise RenderError("Overlaps consume the entire track")
-                clip["set_start_frame"] = cursor - incoming
-                clip["set_start_seconds"] = (cursor - incoming) / sample_rate
-                clip["start_seconds"] = clip["set_start_seconds"]
-                with sf.SoundFile(clip["audio_path"]) as original:
-                    if incoming:
-                        block = original.read(incoming, dtype="float32", always_2d=True)
-                        if previous_tail is None or len(block) != incoming:
-                            raise RenderError("Missing overlap audio")
-                        with sf.SoundFile(overlap_files[position-1]['path']) as verified:
-                            mixed = verified.read(dtype='float32', always_2d=True)
-                        if len(mixed) != incoming:
-                            raise RenderError('Verified overlap length changed')
-                        dest.write(mixed)
-                        transitions[position - 1]["set_start_frame"] = cursor - incoming
-                        transitions[position - 1]["set_end_frame"] = cursor
-                        transitions[position - 1]["set_start_seconds"] = (cursor - incoming) / sample_rate
-                        transitions[position - 1]["set_end_seconds"] = cursor / sample_rate
-                        previous_tail = None
-                        previous_vocal = None
-                    elif position:
-                        transitions[position - 1].update({"set_start_frame": cursor, "set_end_frame": cursor,
-                                                         "set_start_seconds": cursor / sample_rate,
-                                                         "set_end_seconds": cursor / sample_rate})
-                    body = clip["output_frames"] - incoming - outgoing
-                    clip['solo_seconds'] = body / sample_rate
-                    clip['chapter_seconds'] = (clip['output_frames']-outgoing)/sample_rate
-                    section = sections.get(clip['id']) or {}
-                    if section.get('duration_budget_basis')=='chapter interval':
-                        predicted=section.get('predicted_chapter_seconds')
-                        if predicted is None or abs(clip['chapter_seconds']-predicted)>.05:
-                            raise RenderError(f"{clip['id']}: actual CUE chapter disagrees with its duration budget")
-                        if clip['chapter_seconds']<60-1/sample_rate:
-                            raise RenderError(f"{clip['id']}: actual CUE chapter is below the one-minute floor")
-                        clip['chapter_in_target_range']=180-.05<=clip['chapter_seconds']<=240+.05
-                        clip['chapter_duration_exception_reason']=section.get('chapter_duration_exception_reason')
-                        if not clip['chapter_in_target_range'] and not clip['chapter_duration_exception_reason'] and not section.get('allow_long_play'):
-                            raise RenderError(f"{clip['id']}: shortened CUE chapter has no source/constraint exception")
-                    clip['solo_start_seconds'] = cursor / sample_rate
-                    clip['solo_end_seconds'] = (cursor + body) / sample_rate
-                    section = sections.get(clip['id']) or {}
-                    if section.get('maximum_solo_seconds') is not None and clip['solo_seconds'] > section['maximum_solo_seconds'] + 1 / sample_rate:
-                        raise RenderError(f"{clip['id']}: rendered solo exceeds its maximum duration")
-                    if section.get('predicted_solo_seconds') is not None and abs(clip['solo_seconds'] - section['predicted_solo_seconds']) > .05:
-                        raise RenderError(f"{clip['id']}: rendered solo disagrees with the section budget")
-                    fade_in = not incoming
-                    fade_out = not outgoing
-                    phase=(clip.get('warp')or{}).get('constant_output_phase')or{}
-                    padding=max(0,int(phase.get('advance_frames',0))) if fade_out and phase.get('applied') else 0
-                    edge_options={'trailing_silence_frames':padding} if padding else {}
-                    _copy_region(original, dest, body, fade_in=fade_in, fade_out=fade_out,
-                                 **edge_options)
-                    if outgoing:
-                        previous_tail = original.read(outgoing, dtype="float32", always_2d=True)
-                        if clip.get("aligned_vocal_path"):
-                            with sf.SoundFile(clip["aligned_vocal_path"]) as voice:
-                                voice.seek(clip["output_frames"] - outgoing)
-                                previous_vocal = voice.read(outgoing, dtype="float32", always_2d=True)
-                        if len(previous_tail) != outgoing:
-                            raise RenderError("Missing outgoing transition audio")
-                cursor += clip["output_frames"] - incoming
+        if rolling:
+            dest = rolling
+        else:
+            predicted_frames = sum(c['output_frames'] for c in clips) - sum(t['overlap_frames'] for t in transitions)
+            container = "RF64" if predicted_frames * 8 + 4096 >= 2**32 else "WAV"
+            from .integrity import WitnessWriter
+            with sf.SoundFile(temporary, "w", samplerate=sample_rate, channels=2, subtype="FLOAT", format=container) as written:
+                dest = WitnessWriter(written)
+                for position, clip in enumerate(clips):
+                    prior = transitions[position-1] if position else None
+                    outgoing = transitions[position]['overlap_frames'] if position < len(transitions) else 0
+                    append_chapter(clip, sections.get(clip['id']) or {},
+                                   prior['overlap_frames'] if prior else 0, outgoing,
+                                   overlap_files[position-1] if position else None,
+                                   prior, dest, sample_rate, _copy_region)
+        cursor = dest.frames
         measurements = _measure(temporary, witness=dest, regions=zip(transitions,overlap_files))
         if sf.info(temporary).frames != cursor:
             raise RenderError("Rendered length differs from the segment accounting")
@@ -1831,7 +1926,8 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
                 "tracks": clips, "transitions": transitions, "measurements": measurements,
                 "playtime_audit": playtime_audit,
                 "assembly_verification":{'verified':True,'pcm_sha256':dest.digest.hexdigest(),
-                    'overlaps_verified':sum(bool(v) for v in overlap_files),'frames':dest.frames},
+                    'overlaps_verified':sum(bool(v) for v in overlap_files),'frames':dest.frames,
+                    **({'rolling_storage': True, 'retired_bytes': rolling.retired_bytes} if rolling else {})},
                 "limits": {"max_musical_tempo_change": max_tempo_change,
                            "tempo_ramp_max_change": tempo_ramp_max_change,
                            "tempo_ramp_requested_output_seconds": tempo_ramp_seconds,

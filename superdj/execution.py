@@ -81,25 +81,37 @@ def identity(value):
     """Hash file contents, not their names or playlist positions."""
     from dataclasses import asdict, is_dataclass
     import numpy as np
-    if is_dataclass(value):
-        return identity(asdict(value))
-    if isinstance(value, np.ndarray):
-        return value.tolist()
-    if isinstance(value, np.generic):
-        return value.item()
-    if isinstance(value, dict):
-        return {k: identity(v) for k, v in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [identity(v) for v in value]
-    if isinstance(value, (str, Path)):
-        try:
-            path = Path(value)
-            if path.is_file():
-                return {'sha256': current().digest(path) if current() else sha256(path), 'bytes': path.stat().st_size}
-        except (OSError, ValueError):
-            pass
-        return str(value)
-    return value
+    session = current()
+    paths = {}
+
+    def normalize(item):
+        if is_dataclass(item):
+            return normalize(asdict(item))
+        if isinstance(item, np.ndarray):
+            return item.tolist()
+        if isinstance(item, np.generic):
+            return item.item()
+        if isinstance(item, dict):
+            return {k: normalize(v) for k, v in item.items()}
+        if isinstance(item, (list, tuple)):
+            return [normalize(v) for v in item]
+        if isinstance(item, (str, Path)):
+            name = str(item)
+            if name not in paths:
+                result = name
+                try:
+                    path = Path(item)
+                    if path.is_file():
+                        result = {'sha256': session.digest(path) if session else sha256(path),
+                                  'bytes': path.stat().st_size}
+                except (OSError, ValueError):
+                    pass
+                paths[name] = result
+            result = paths[name]
+            return dict(result) if isinstance(result, dict) else result
+        return item
+
+    return normalize(value)
 
 
 def key_for(value):
@@ -352,6 +364,8 @@ class Session:
         self.digests = {}
         self.memo = {}
         self.decode_locks = {}
+        self.decode_leases = {}
+        self.decode_retained = set()
         self.lock = threading.Lock()
         self.model_condition = threading.Condition()
         self.model_running = 0
@@ -717,7 +731,11 @@ def cached(stage, dependencies, producer, owned):
         # Explicit SDK work trees must not escape the same storage budget.
         if not (session.persistent and Path(owned).resolve().is_relative_to(session.root.resolve())):
             session.work_budget.watch(owned)
-        session.check_storage()
+        # Persistent lookup can create its on-disk object lock. Temporary
+        # index/memo hits are read-only; their write paths have their own
+        # admissions, and a real producer is checked below before it starts.
+        if session.persistent:
+            session.check_storage()
     index = getattr(session, 'render_index', None)
     if index is not None:
         return index.cached(_cached, stage, dependencies, producer, owned)
@@ -733,6 +751,7 @@ def _cached(stage, dependencies, producer, owned):
         if memo_key in session.memo:
             session.count(stage + '_memory_hits')
             return json.loads(json.dumps(session.memo[memo_key]))
+        session.check_storage()
         started = time.perf_counter()
         try:
             result = producer()

@@ -4,7 +4,7 @@ This estimates attack time, not waveform phase or a calibrated kick probability.
 Unrecognised beats remain explicit gaps in coverage.
 """
 from pathlib import Path
-from .derived_audio import derived_scope
+from .derived_audio import derived, derived_scope
 import math
 import numpy as np
 import soundfile as sf
@@ -14,19 +14,37 @@ from scipy.ndimage import map_coordinates
 from scipy.interpolate import PchipInterpolator
 from scipy.stats import binom
 
+def attack_band(audio, sample_rate, band_hz, mono=None):
+    """The same 8 kHz band PCM for source, template and actual-mix audits."""
+    def calculate():
+        divisor=math.gcd(sample_rate,8000)
+        signal = (mono() if mono is not None else
+                  resample_poly(np.mean(audio,axis=1),8000//divisor,sample_rate//divisor))
+        return sosfiltfilt(butter(3,band_hz,btype='bandpass',fs=8000,output='sos'),signal)
+    return derived('attack_band',audio,(sample_rate,tuple(band_hz)),calculate)
+
+
 def attack_events(audio, sample_rate, centres, search_seconds=.12,attack_band_hz=(100,1400)):
     rate=8000
-    divisor=math.gcd(sample_rate,rate)
-    mono=resample_poly(np.mean(audio,axis=1),rate//divisor,sample_rate//divisor)
-    filtered=sosfiltfilt(butter(3,attack_band_hz,btype='bandpass',fs=rate,output='sos'),mono)
-    energy=uniform_filter1d(filtered**2,max(1,round(.002*rate)))
-    lag=round(.008*rate)
-    novelty=np.maximum(energy-np.r_[np.zeros(lag),energy[:-lag]],0)
-    low=sosfiltfilt(butter(3,(35,180),btype='bandpass',fs=rate,output='sos'),mono)
-    low_energy=uniform_filter1d(low**2,round(.010*rate))
+    def calculate():
+        mono=None
+        def mono_source():
+            nonlocal mono
+            if mono is None:
+                divisor=math.gcd(sample_rate,rate)
+                mono=resample_poly(np.mean(audio,axis=1),rate//divisor,sample_rate//divisor)
+            return mono
+        filtered=attack_band(audio,sample_rate,attack_band_hz,mono_source)
+        energy=uniform_filter1d(filtered**2,max(1,round(.002*rate)))
+        lag=round(.008*rate)
+        novelty=np.maximum(energy-np.r_[np.zeros(lag),energy[:-lag]],0)
+        low=attack_band(audio,sample_rate,(35,180),mono_source)
+        low_energy=uniform_filter1d(low**2,round(.010*rate))
+        return novelty,low_energy
+    novelty,low_energy=derived('attack_novelty',audio,(sample_rate,tuple(attack_band_hz)),calculate)
     rows=[]
     for i,centre in enumerate(centres):
-        lo=max(0,round((centre-search_seconds)*rate));hi=min(len(mono),round((centre+search_seconds)*rate))
+        lo=max(0,round((centre-search_seconds)*rate));hi=min(len(novelty),round((centre+search_seconds)*rate))
         if hi-lo<8:continue
         peak=lo+int(np.argmax(novelty[lo:hi]));value=float(novelty[peak]);onset=peak
         while onset>lo and novelty[onset-1]>.2*value:onset-=1
@@ -107,8 +125,7 @@ def repeated_waveform_family(audio,sample_rate,rows,attack_band_hz=(100,1400)):
     """
     candidates=[r for r in rows if r['eligible']]
     if len(candidates)<8:return []
-    divisor=math.gcd(sample_rate,8000);band=resample_poly(np.mean(audio,axis=1),8000//divisor,sample_rate//divisor)
-    band=sosfiltfilt(butter(3,attack_band_hz,btype='bandpass',fs=8000,output='sos'),band)
+    band=attack_band(audio,sample_rate,attack_band_hz)
     candidates=[r for r in candidates if round(r['time']*8000)>=96 and round(r['time']*8000)+360<=len(band)]
     if len(candidates)<8:return []
     templates=np.asarray([band[round(r['time']*8000)-96:round(r['time']*8000)+360] for r in candidates])
@@ -125,8 +142,7 @@ def augment_source_attacks(audio,sample_rate,centres,accepted,attack_band_hz=(10
     is promoted just because a beat-model point exists.
     """
     if len(accepted)<8:return accepted
-    divisor=math.gcd(sample_rate,8000);band=resample_poly(np.mean(audio,axis=1),8000//divisor,sample_rate//divisor)
-    band=sosfiltfilt(butter(3,attack_band_hz,btype='bandpass',fs=8000,output='sos'),band)
+    band=attack_band(audio,sample_rate,attack_band_hz)
     references=[]
     for r in accepted:
         centre=round(r['time']*8000)
@@ -146,6 +162,7 @@ def augment_source_attacks(audio,sample_rate,centres,accepted,attack_band_hz=(10
         if best:result.append(best)
     return sorted(result,key=lambda r:r['index'])
 
+@derived_scope()
 def refine_source_controls(path,warp,sample_rate,evidence=None):
     from copy import deepcopy
     from .timing_safety import initialize_rate_reference,audit_warp_rates,classify_native_phase,SourceWindowFailure,_native_consensus
@@ -290,9 +307,7 @@ def refine_source_controls(path,warp,sample_rate,evidence=None):
                                             'output_seconds':point['output_seconds'],'offset_seconds':actual-old,
                                             **{k:row[k] for k in ('source_template_correlation','source_template_margin','recognition') if k in row}})
         if accepted and not isolated:
-            divisor=math.gcd(rate,8000)
-            band=resample_poly(np.mean(audio,axis=1),8000//divisor,rate//divisor)
-            band=sosfiltfilt(butter(3,band_hz,btype='bandpass',fs=8000,output='sos'),band)
+            band=attack_band(audio,rate,band_hz)
             templates=[]
             for row in accepted:
                 centre=round(row['time']*8000);first=centre-96;last=centre+360
@@ -303,7 +318,7 @@ def refine_source_controls(path,warp,sample_rate,evidence=None):
             reports[role]['attack_templates_path']=str(template_path)
             # Independently retain the bass-body view of every recognized
             # source attack, including those recovered behind stronger fills.
-            bass=sosfiltfilt(butter(3,(35,180),btype='bandpass',fs=8000,output='sos'),resample_poly(np.mean(audio,axis=1),8000//divisor,rate//divisor))
+            bass=attack_band(audio,rate,(35,180))
             low_templates=[bass[round(row['time']*8000)-96:round(row['time']*8000)+360] for row in accepted]
             low_path=Path(path).with_name(Path(path).stem+f'-{role}-bass-attack-templates.npz')
             np.savez_compressed(low_path,templates=np.asarray(low_templates,dtype='float32'))
@@ -341,12 +356,8 @@ def refine_source_controls(path,warp,sample_rate,evidence=None):
 
 def template_attack_rows(audio,sample_rate,centres,templates,minimum_correlation=.65,attack_band_hz=(100,1400)):
     """Find the same source kick shape, rather than any nearby novelty peak."""
-    rate=8000;divisor=math.gcd(sample_rate,rate)
-    from .derived_audio import derived
-    def calculate():
-        band=resample_poly(np.mean(audio,axis=1),rate//divisor,sample_rate//divisor)
-        return sosfiltfilt(butter(3,attack_band_hz,btype='bandpass',fs=rate,output='sos'),band)
-    band=derived('attack_band',audio,(sample_rate,tuple(attack_band_hz)),calculate)
+    rate=8000
+    band=attack_band(audio,sample_rate,attack_band_hz)
     pre=96;search=280;rows=[]
     for index,(centre,template) in enumerate(zip(centres,templates)):
         post=len(template)-pre
@@ -358,8 +369,88 @@ def template_attack_rows(audio,sample_rate,centres,templates,minimum_correlation
         scores=cross/np.sqrt(np.maximum(power*np.sum(template**2),1e-30));peak=int(np.argmax(scores))
         outside=np.abs(np.arange(len(scores))-peak)>24
         margin=float(scores[peak]-np.max(scores[outside])) if outside.any() else 1.
-        rows.append({'index':index,'time':centre+(peak-search)/rate,'eligible':bool(scores[peak]>=minimum_correlation and margin>=.02 and 2<peak<len(scores)-3),'template_correlation':float(scores[peak]),'alternative_peak_margin':margin})
+        rows.append({'index':index,'time':(target+peak-search)/rate,'eligible':bool(scores[peak]>=minimum_correlation and margin>=.02 and 2<peak<len(scores)-3),'template_correlation':float(scores[peak]),'alternative_peak_margin':margin})
     return rows
+
+
+def canonical_deck_front_views(audio,sample_rate,centres,source,legacy_primary,legacy_initial=None):
+    """Re-recognize the same native causal event after the actual backend.
+
+    A confirmed canonical short reference is still exactly 24ms; the longer
+    waveform establishes event identity, never substitutes for the short
+    leading-front measurement. Independently eligible old views remain
+    explicit contradictions, rather than disappearing behind a new match.
+    """
+    from .native_onset_grid import (REFERENCE_BAND,REFERENCE_PRE,REFERENCE_FULL_POST,
+        REFERENCE_INITIAL_POST,match_reference_templates)
+    from .integrity import _timing_limit_exceeded
+    events=source['events'];contract=source['native_mixture_reference']
+    with np.load(source['canonical_front_attack_templates_path'])as saved:full=saved['templates']
+    with np.load(source['canonical_initial_front_attack_templates_path'])as saved:short=saved['templates']
+    if (full.shape!=(len(events),REFERENCE_PRE+REFERENCE_FULL_POST)
+            or short.shape!=(len(events),REFERENCE_PRE+REFERENCE_INITIAL_POST)
+            or not np.isfinite(full).all() or not np.isfinite(short).all()
+            or not np.array_equal(short,full[:,:REFERENCE_PRE+REFERENCE_INITIAL_POST])):
+        raise ValueError('Canonical timed front references no longer represent the same original native event')
+    full_rows=match_reference_templates(audio,sample_rate,centres,full,band=REFERENCE_BAND,
+        minimum_correlation=.90,minimum_margin=.02)
+    short_rows=match_reference_templates(audio,sample_rate,centres,short,band=REFERENCE_BAND,
+        minimum_correlation=.90,minimum_margin=.02)
+    if (len(full_rows)!=len(events)or len(short_rows)!=len(events)or len(legacy_primary)!=len(events)
+            or (legacy_initial is not None and len(legacy_initial)!=len(events))):
+        raise ValueError('Timed canonical source event count changed')
+    full_visible=set(contract['canonical_primary_visible_beats'])
+    short_visible=set(contract['canonical_initial_front_visible_beats'])
+    legacy_initial_visible=set(contract.get('legacy_initial_front_visible_beats',[]))
+    if not short_visible<=full_visible:
+        raise ValueError('Canonical initial front lacks its native full-event identity')
+    empty=lambda i,c:{'index':i,'time':c,'eligible':False,'skip_view':True}
+    selected_full=[];selected_short=[];extra_full=[];extra_short=[];conflict_short=[]
+    for i,(event,centre,full_row,short_row,old_row) in enumerate(zip(events,centres,full_rows,short_rows,legacy_primary)):
+        beat=event['beat'];old_short=legacy_initial[i]if legacy_initial is not None else empty(i,centre)
+        if beat in full_visible:
+            new={**full_row,'measurement_identity':'canonical_causal_full_native_event'}
+            if not new['eligible']:new['reason']='canonical full native event not independently recognized in actual timed output'
+            selected_full.append(new)
+            extra_full.append({**old_row,'measurement_identity':'legacy_same_native_event_additional_contradiction_view'}
+                if old_row['eligible']else empty(i,centre))
+        else:
+            selected_full.append(old_row);extra_full.append(empty(i,centre))
+        if beat in short_visible:
+            short_ok=bool(short_row['eligible']);full_ok=bool(full_row['eligible'])
+            disagreement=(short_ok and full_ok and _timing_limit_exceeded(abs(short_row['time']-full_row['time']),
+                .003,reference_seconds=max(1.,abs(centre),abs(short_row['time']),abs(full_row['time']))))
+            same_identity=bool(short_ok and full_ok and not disagreement)
+            chosen={**short_row,'eligible':same_identity,'measurement_identity':'canonical_causal_24ms_native_front',
+                    'same_event_full_template_correlation':full_row.get('template_correlation'),
+                    'same_event_full_template_eligible':full_ok,
+                    'same_event_full_minus_short_seconds':full_row['time']-short_row['time'] if short_ok and full_ok else None}
+            if not same_identity:
+                chosen['reason']=('canonical short and long native event contradict in actual timed PCM' if disagreement else
+                    'canonical 24ms leading-front or independent full native event identity is ambiguous in actual timed PCM')
+            selected_short.append(chosen)
+            # A separately eligible short/full conflict is a measured acoustic
+            # contradiction, never erased by a better long/body match.
+            conflict_short.append({**short_row,'measurement_identity':'canonical_short_identity_timing_contradiction'}
+                if disagreement else empty(i,centre))
+            extra_short.append({**old_short,'measurement_identity':'legacy_same_native_front_additional_contradiction_view'}
+                if beat in legacy_initial_visible and old_short['eligible']else empty(i,centre))
+        else:
+            selected_short.append(old_short if beat in legacy_initial_visible else
+                {'index':i,'time':centre,'eligible':False,'reason':'no uniquely visible native canonical or legacy initial front'})
+            extra_short.append(empty(i,centre));conflict_short.append(empty(i,centre))
+    additional=[('legacy_primary',extra_full),('legacy_initial_front',extra_short),
+                ('canonical_initial_front_conflict',conflict_short)]
+    if source.get('pcm_front_attack_templates_path'):
+        from .native_sample_timing import localize_sample_fronts
+        with np.load(source['pcm_front_attack_templates_path'],allow_pickle=False) as archive:
+            precise=localize_sample_fronts(audio,sample_rate,selected_short,archive['templates'],
+                                           source['prepared_pcm_front_frames'],source['prepared_pcm_front_offsets'])
+        additional.append(('pcm_initial_front',[
+            {**point,'time':point['observed_pcm_frame']/sample_rate,'eligible':True,
+             'measurement_identity':'native_rate_causal_leading_front'} if point is not None
+            else empty(i,centres[i]) for i,point in enumerate(precise)]))
+    return selected_full,selected_short,additional
 
 
 def preserve_rendered_attacks(path, source_path, warp, sample_rate, gain=1., source_origin_seconds=0., roles=('head','tail'),record_templates=True):
@@ -414,7 +505,7 @@ def preserve_rendered_attacks(path, source_path, warp, sample_rate, gain=1., sou
 
 @derived_scope()
 def rendered_attack_audit(path,warp,sample_rate):
-    measured=[];pending=[]
+    measured=[];pending=[];body_landmarks=[]
     for role,source in warp.get('source_kick_alignment',{}).items():
         mapping=warp['input_output_beat_mapping'][role]
         if not source['events']:
@@ -434,18 +525,31 @@ def rendered_attack_audit(path,warp,sample_rate):
         if source.get('attack_kind')=='isolated_peak':
             by_index={r['index']:r for r in rows}
             rows=[{**by_index.get(i,{'time':float(centre)}),'eligible':i in by_index} for i,centre in enumerate(centres)]
-        views=[('primary',rows)]
+        views=[('primary',rows)];legacy_initial=None
         if source.get('bass_attack_templates_path'):
             protected_bass=warp.get('native_attack_preservation',{}).get('bass_mixture_attack_templates',{}).get(role)
             with np.load(protected_bass or source['bass_attack_templates_path']) as saved:low_templates=saved['templates']
-            views.append(('bass_body',template_attack_rows(audio,sample_rate,centres,low_templates,minimum_correlation=.90,attack_band_hz=(35,180))))
+            bass_rows=template_attack_rows(audio,sample_rate,centres,low_templates,minimum_correlation=.90,attack_band_hz=(35,180))
+            if source.get('canonical_front_attack_templates_path'):
+                for row in bass_rows:
+                    row['measurement_identity']='front_centered_signed_bass_waveform'
+            views.append(('bass_body',bass_rows))
         contract=source.get('native_mixture_reference',{})
         if source.get('initial_front_attack_templates_path'):
             with np.load(source['initial_front_attack_templates_path']) as archive:initial=archive['templates']
             initial_rows=template_attack_rows(audio,sample_rate,centres,initial,minimum_correlation=.90,attack_band_hz=source.get('attack_band_hz',(100,1400)))
             visible=set(contract.get('initial_front_visible_beats',[]))
+            if source.get('canonical_front_attack_templates_path'):
+                visible=set(contract.get('legacy_initial_front_visible_beats',[]))
             for row,event in zip(initial_rows,source['events']):row['eligible']=row['eligible'] and event['beat'] in visible
+            legacy_initial=initial_rows
             views.append(('initial_front',initial_rows))
+        if source.get('canonical_front_attack_templates_path'):
+            if not source.get('canonical_initial_front_attack_templates_path') or 'canonical_primary_visible_beats'not in contract:
+                raise ValueError('Confirmed source canonical front contract is incomplete before actual output audit')
+            primary,initial,additional=canonical_deck_front_views(audio,sample_rate,centres,source,rows,legacy_initial)
+            views=[(view,values)for view,values in views if view not in ('primary','initial_front')]
+            views=[('primary',primary),*views,('initial_front',initial),*additional]
         for label,key,band,minimum in [('primary','attack_templates_path',source.get('attack_band_hz',(100,1400)),.65),
                                       ('bass','bass_attack_templates_path',(35,180),.90)]:
             original=source.get('estimated_drum_'+key)
@@ -458,6 +562,7 @@ def rendered_attack_audit(path,warp,sample_rate):
             views.append(('estimated_'+label,independent))
         for view,view_rows in views:
           for row,event in zip(view_rows,source['events']):
+            if row.get('skip_view'):continue
             if (view=='bass_body' and 'mixture_bass_visible_beats' in contract
                     and event['beat'] not in contract['mixture_bass_visible_beats']):
                 pending.append({'role':role,'beat':event['beat'],'view':view,
@@ -469,14 +574,37 @@ def rendered_attack_audit(path,warp,sample_rate):
             if view=='initial_front' and event['beat'] not in set(contract.get('initial_front_visible_beats',[])):
                 pending.append({'role':role,'beat':event['beat'],'view':view,'reason':'initial front not uniquely recognizable in native source','native_source_timing_unverified':True});continue
             if not row['eligible']:
-                pending.append({'role':role,'beat':event['beat'],'view':view,'reason':'output attack ambiguous'});continue
-            actual=first/sample_rate+row['time'];target=event['output_seconds']
+                detail=({k:row[k]for k in ('measurement_identity','template_correlation','alternative_peak_margin',
+                        'same_event_full_template_correlation','same_event_full_template_eligible','same_event_full_minus_short_seconds')if k in row}
+                        if row.get('measurement_identity')else {})
+                pending.append({'role':role,'beat':event['beat'],'view':view,'reason':row.get('reason','output attack ambiguous'),**detail});continue
+            actual=first/sample_rate+row['time'];target=event['output_seconds'];delay=actual-target
+            frames={}
+            if 'observed_pcm_frame' in row:
+                observed_frame=first+row['observed_pcm_frame']
+                expected_frame=round(target*sample_rate)
+                actual=observed_frame/sample_rate
+                delay=(observed_frame-expected_frame)/sample_rate
+                frames={'observed_output_frame':observed_frame,'expected_output_frame':expected_frame,
+                        'prepared_pcm_front_frame':row['prepared_pcm_front_frame'],
+                        'pcm_front_correlation':row['pcm_front_correlation']}
             measured.append({'role':role,'beat':event['beat'],'view':view,'expected_seconds':target,'observed_seconds':actual,
-                             'grid_output_seconds':target,'delay_seconds':actual-target,
-                             **{k:row[k] for k in ('template_correlation','alternative_peak_margin') if k in row}})
+                             'grid_output_seconds':target,'delay_seconds':delay,**frames,
+                             **{k:row[k] for k in ('template_correlation','alternative_peak_margin','measurement_identity',
+                                 'same_event_full_template_correlation','same_event_full_template_eligible','same_event_full_minus_short_seconds') if k in row}})
+        if source.get('native_estimate_witnesses'):
+            from .native_onset_estimate_witness import audit_native_estimate_witnesses
+            independent=audit_native_estimate_witnesses(audio,sample_rate,first,source)
+            measured.extend({**p,'role':role}for p in independent['measured'])
+            pending.extend({**p,'role':role}for p in independent['unverified'])
+        if source.get('native_body_landmarks'):
+            from .native_body_timing import audit_body_landmarks
+            checked=audit_body_landmarks(audio,sample_rate,first,source['native_body_landmarks'])
+            body_landmarks.extend({**point,'role':role} for point in checked)
     return {'measured':measured,'unverified':pending,
             'maximum_measured_drift_seconds':max((abs(p['delay_seconds']) for p in measured),default=None),
             'all_interior_beats_verified':bool(measured and not pending),
+            **({'separate_body_landmarks':body_landmarks} if body_landmarks else {}),
             'measurement':'recognized source primary attack template against the common output clock; source offsets are corrected, not retained'}
 
 def validate_overlap_attacks(clips,transitions,tolerance_seconds=.003):
@@ -485,11 +613,14 @@ def validate_overlap_attacks(clips,transitions,tolerance_seconds=.003):
     reports=[]
     for index,edge in enumerate(transitions):
         if edge.get('tempo_technique')!='shared_phase_sync':continue
-        sides=[];observations=[];timestamp_scales=[]
+        sides=[];observations=[];timestamp_scales=[];body_witnesses=[]
         for clip,role in ((clips[index],'tail'),(clips[index+1],'head')):
             audit=(clip.get('warp') or {}).get('post_render_transient_audit',{}).get('final',{})
             from .source_observability import required_bass_views
             source=(clip.get('warp') or {}).get('source_kick_alignment',{}).get(role,{})
+            canonical_required=set(source.get('native_mixture_reference',{}).get('canonical_primary_required_beats',[]))
+            canonical_observed={p['beat'] for p in audit.get('measured',[]) if p['role']==role and p.get('view')=='primary'}
+            if canonical_required-canonical_observed:raise ValueError(f"{clip['id']}: known native causal primary fronts remain unverified in rendered PCM")
             initial_required=set(source.get('native_mixture_reference',{}).get('initial_front_required_beats',[]))
             initial_observed={p['beat'] for p in audit.get('measured',[]) if p['role']==role and p.get('view')=='initial_front'}
             if initial_required-initial_observed:raise ValueError(f"{clip['id']}: known native initial fronts remain unverified in rendered PCM")
@@ -500,12 +631,24 @@ def validate_overlap_attacks(clips,transitions,tolerance_seconds=.003):
             observed_estimate={p['beat'] for p in audit.get('measured',[]) if p['role']==role and p.get('view')=='estimated_bass'}
             if required['estimate']-observed_estimate:
                 raise ValueError(f"{clip['id']}: independently visible recovered bass signatures remain unverified")
+            witnesses=source.get('native_estimate_witnesses')or {}
+            independent=[p for p in audit.get('measured',[]) if p['role']==role and p.get('witness_only')]
+            if witnesses:
+                required_views={(b,'native_estimate_mixture')for b in witnesses.get('required_mixture_beats',[])}|{
+                    (b,'native_estimate_estimated')for b in witnesses.get('required_estimated_beats',[])}
+                seen={(p['beat'],p['view']) for p in independent};missing=required_views-seen
+                if missing:raise ValueError(f"{clip['id']}: independently recovered native body witnesses remain unverified")
+                if any(_timing_limit_exceeded(abs(p['delay_seconds']),tolerance_seconds,reference_seconds=max(1.,abs(p['expected_seconds']),abs(p['observed_seconds']))) for p in independent):
+                    raise ValueError(f"{clip['id']}: independently recovered native body witnesses miss their mapped physical reference")
+                body_witnesses.append({'source_id':clip['id'],'role':role,'required_views':sorted(required_views),
+                    'recognized_views':len(seen),'maximum_mapped_body_error_seconds':max((abs(p['delay_seconds']) for p in independent),default=None),
+                    'excluded_from_primary_shared_clock_coincidence':True})
             # Legacy latency checks retained source offsets. Subtract the
             # actual shared grid here, so two individually accurate warps
             # cannot hide different original attack offsets.
             side={};points={};timestamp_scale=1.
             for p in audit.get('measured',[]):
-                if p['role']!=role:continue
+                if p['role']!=role or p.get('witness_only'):continue
                 timestamp_scale=max(timestamp_scale,abs(p['observed_seconds']),abs(p['grid_output_seconds']))
                 error=p['observed_seconds']-p['grid_output_seconds']
                 points.setdefault(p['beat'],[]).append(error)
@@ -532,6 +675,7 @@ def validate_overlap_attacks(clips,transitions,tolerance_seconds=.003):
                 'acoustic_tolerance_increased':False,
                 'conservative_pair_error_bound_seconds':sum(side_maxima) if sparse else maximum,
                 'measurement':'rendered primary attack coincidence between decks; maximum over shared measured events'}
+        if body_witnesses:report['independent_native_body_witnesses']=body_witnesses
         edge['paired_attack_audit']=report;reports.append(report)
         if _timing_limit_exceeded(maximum,tolerance_seconds,reference_seconds=max(timestamp_scales)):
             error=ValueError(f"{edge['from']} → {edge['to']}: rendered attacks differ by {maximum*1000:.2f} ms; cannot export as aligned")
@@ -600,7 +744,7 @@ def fine_align_rendered(path,warp,sample_rate,attempts=4,tolerance_seconds=.0015
         for role in ('head','tail'):
             grouped={}
             for point in audit['measured']:
-                if point['role']==role:grouped.setdefault(point['grid_output_seconds'],[]).append(point)
+                if point['role']==role and not point.get('witness_only'):grouped.setdefault(point['grid_output_seconds'],[]).append(point)
             # Primary and bass are independent observations of one physical
             # event. Use one minimax timing control, then recheck both views.
             events=[]

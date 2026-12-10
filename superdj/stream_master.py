@@ -9,6 +9,7 @@ import ast
 import copy
 import hashlib
 import inspect
+import io
 import tempfile
 import textwrap
 import threading
@@ -223,38 +224,85 @@ def release_state(values,coefficient,state):
     return _release(values,coefficient,state)
 
 
-def lookahead(audio,path,envelope_path,module,gain,ceiling_db,ms,release_ms):
+@contextmanager
+def _processing_streams(audio, path, *, channels=None, inplace=False):
+    if not inplace:
+        with double_writer(path, audio, channels) as output:
+            yield audio.blocks, lambda _start, data: output.write(data)
+        return
+
+    if Path(path) != audio.path or audio.channels != 2 or channels not in (None, 2):
+        raise ValueError('In-place mastering requires its owned stereo scratch file')
+    audio.close()
+    with sf.SoundFile(audio.path, 'r+') as stream:
+        if stream.format != 'WAV' or stream.subtype != 'DOUBLE' or stream.channels != 2:
+            raise ValueError('In-place mastering requires stereo DOUBLE WAV scratch')
+
+        def blocks():
+            for start in range(0, audio.frames, audio.block):
+                count = min(audio.block, audio.frames-start)
+                stream.seek(start)
+                block = stream.read(count, dtype='float64', always_2d=True)
+                if len(block) != count or not np.isfinite(block).all():
+                    raise ValueError('Incomplete or invalid mastering scratch PCM')
+                yield block
+
+        def write(start, data):
+            stream.seek(start)
+            stream.write(data)
+
+        yield blocks, write
+
+
+def _limiter_envelope(blocks, gain, ceiling, coefficient):
+    state = 1.
+    for block in blocks():
+        peak = np.max(np.abs(block*gain), axis=1)
+        needed = np.where(peak>ceiling, ceiling/np.maximum(peak,1e-10), 1.)
+        smoothed, state = release_state(needed, coefficient, state)
+        yield smoothed
+
+
+def lookahead(audio, path, module, gain, ceiling_db, ms, release_ms, *, inplace=False):
     ceiling = 10**(ceiling_db/20)
     ahead = int(audio.rate*ms/1000.)
     coefficient = np.exp(-1./(audio.rate*release_ms/1000.))
-    state = 1.; lowest = 1.
-    with double_writer(envelope_path,audio,1) as output:
-        for block in audio.blocks():
-            peak = np.max(np.abs(block*gain),axis=1)
-            needed = np.where(peak>ceiling,ceiling/np.maximum(peak,1e-10),1.)
-            smoothed,state = release_state(needed,coefficient,state)
-            lowest = min(lowest,float(np.min(smoothed)))
-            output.write(smoothed)
-    with sf.SoundFile(envelope_path) as envelope, double_writer(path,audio) as output:
+    window = ahead + 1
+    with _processing_streams(audio, path, inplace=inplace) as (blocks, write):
+        envelope = _limiter_envelope(blocks, gain, ceiling, coefficient)
         start = 0
-        for block in audio.blocks():
-            n = len(block)
-            if ahead<audio.frames:
-                envelope.seek(start)
-                values = envelope.read(n+ahead,dtype='float64')
-                if len(values)<n+ahead:
-                    values = np.concatenate((values,np.ones(n+ahead-len(values))))
-                window = ahead+1
-                shifted = minimum_filter1d(values,size=window,origin=-(window//2))[:n]
-            else:
-                shifted = np.full(n,lowest,dtype=np.float64)
-            output.write(module.soft_clip((block*gain)*shifted[:,None],ceiling))
-            start += n
-    Path(envelope_path).unlink()
+        if ahead >= audio.frames:
+            lowest = min((float(np.min(block)) for block in envelope), default=1.)
+            for block in blocks():
+                write(start, module.soft_clip((block*gain)*lowest, ceiling))
+                start += len(block)
+        else:
+            # The next few envelope samples are enough to apply the same
+            # forward minimum. Both readers consume a block before writing
+            # it, so the in-place route never feeds limited PCM back in.
+            pending = np.empty(0, dtype=np.float64)
+            for block in blocks():
+                count = len(block)
+                required = count + ahead
+                chunks = [pending]
+                buffered = len(pending)
+                while buffered < required:
+                    following = next(envelope, None)
+                    if following is None:
+                        chunks.append(np.ones(required-buffered, dtype=np.float64))
+                        break
+                    chunks.append(following)
+                    buffered += len(following)
+                values = np.concatenate(chunks)
+                shifted = minimum_filter1d(values[:required], size=window,
+                                           origin=-(window//2))[:count]
+                write(start, module.soft_clip((block*gain)*shifted[:,None], ceiling))
+                pending = values[count:].copy()
+                start += count
     return FileAudio(path,audio.block,readers=audio.readers)
 
 
-def reactive(audio,path,module,ceiling_db,*,gain=1.,mono=False):
+def reactive(audio,path,module,ceiling_db,*,gain=1.,mono=False,inplace=False):
     # A first pass measures the gained signal, preserving multiplication order.
     class Gained:
         frames,channels,block = audio.frames,audio.channels,audio.block
@@ -263,18 +311,49 @@ def reactive(audio,path,module,ceiling_db,*,gain=1.,mono=False):
     ceiling = 10**(ceiling_db/20)
     reduction = ceiling/measured if measured>ceiling else None
     channels = 1 if mono else audio.channels
-    with double_writer(path,audio,channels) as output:
-        for block in audio.blocks():
+    with _processing_streams(audio, path, channels=channels, inplace=inplace) as (blocks, write):
+        start = 0
+        for block in blocks():
             # Upstream converts to mono before its final reactive guard.
             block = block[:,:1] if mono else block
             block = block*gain
             if reduction is not None:
                 block = block*reduction
-            output.write(module.soft_clip(block,ceiling))
+            write(start, module.soft_clip(block,ceiling))
+            start += len(block)
     return FileAudio(path,audio.block,readers=audio.readers)
 
 
-def write_dithered(audio,path,*,seed=None):
+class _BoundedFlacOutput(io.BufferedRandom):
+    def __init__(self, raw, maximum):
+        super().__init__(raw)
+        self.maximum = maximum
+        self.exceeded = False
+
+    def write(self, data):
+        if self.tell() + len(data) > self.maximum:
+            self.exceeded = True
+            return 0  # libsndfile observes a short virtual-I/O write.
+        return super().write(data)
+
+
+def _wav_pcm24_integers(block, rate, channels):
+    # libsndfile's float conversion differs between WAV and FLAC. Quantize
+    # with the original WAV codec, then send integer PCM to FLAC unchanged.
+    memory = io.BytesIO()
+    with sf.SoundFile(memory, 'w', samplerate=rate, channels=channels,
+                      subtype='PCM_24', format='WAV') as stream:
+        stream.write(block)
+    memory.seek(0)
+    with sf.SoundFile(memory) as stream:
+        return stream.read(dtype='int32', always_2d=True)
+
+
+def _pcm_digest_update(digest, samples):
+    digest.update(np.asarray(samples, dtype='<i4').tobytes())
+
+
+def write_dithered(audio,path,*,seed=None,compressed_pcm=False):
     """Same two whole-array uniform draws in bounded storage, including mono."""
     first = np.random.default_rng(seed)
     second = copy.deepcopy(first)
@@ -284,20 +363,51 @@ def write_dithered(audio,path,*,seed=None):
         second.uniform(-.5,.5,size=n)
         remaining -= n
     fmt = 'RF64' if audio.frames*audio.channels*3+4096>=2**32 else 'WAV'
-    with sf.SoundFile(path,'w',samplerate=audio.rate,channels=audio.channels,subtype='PCM_24',format=fmt) as output:
+    digest = hashlib.sha256() if compressed_pcm else None
+    options = {'format': 'FLAC', 'compression_level': 1.0} if compressed_pcm else {'format': fmt}
+    with sf.SoundFile(path,'w',samplerate=audio.rate,channels=audio.channels,subtype='PCM_24',**options) as output:
         for block in audio.blocks():
             noise = first.uniform(-.5,.5,size=block.shape)+second.uniform(-.5,.5,size=block.shape)
             noise *= 1./2**23
-            output.write(block+noise)
+            samples = block+noise
+            if digest is not None:
+                samples = _wav_pcm24_integers(samples, audio.rate, audio.channels)
+                _pcm_digest_update(digest, samples)
+            output.write(samples)
+    return digest.hexdigest() if digest is not None else None
+
+
+def _verify_private_master(path, expected, *, frames, channels, rate):
+    digest = hashlib.sha256()
+    decoded = 0
+    with sf.SoundFile(path) as source:
+        if (source.format, source.subtype, source.frames, source.channels, source.samplerate) != (
+                'FLAC', 'PCM_24', frames, channels, rate):
+            raise ValueError('Compressed private master changed its PCM geometry')
+        for samples in source.blocks(blocksize=262144, dtype='int32', always_2d=True):
+            _pcm_digest_update(digest, samples)
+            decoded += len(samples)
+    if decoded != frames or digest.hexdigest() != expected:
+        raise ValueError('Compressed private master differs from the original quantized PCM')
+    return {'verified_frames': decoded, 'pcm_s32le_sha256': expected,
+            'master_format': 'FLAC', 'master_subtype': 'PCM_24'}
 
 
 def master(input_path,output_path,module,*,target_lufs=-14.,ceiling_db=-1.5,
            limiter_lookahead_ms=5.,block=65536,scratch=None,seed=None,lra_jobs=1,
-           bypass_highpass=False):
+           bypass_highpass=False,replay_pcm=False,compressed_pcm=False,maximum_master_bytes=None):
     """Ordinary bounded preset; explicit highpass bypass preserves an audited mix phase."""
     if type(bypass_highpass) is not bool:
         raise ValueError("bypass_highpass must be an explicit boolean")
+    if type(replay_pcm) is not bool:
+        raise ValueError('replay_pcm must be an explicit boolean')
+    if type(compressed_pcm) is not bool or compressed_pcm and not replay_pcm:
+        raise ValueError('Compressed master requires explicitly selected replay mastering')
+    if compressed_pcm and (Path(output_path).suffix.lower() != '.flac'
+                          or type(maximum_master_bytes) is not int or maximum_master_bytes <= 0):
+        raise ValueError('Compressed replay mastering requires a FLAC path and an exact byte admission')
     from .lra_parallel import parallel_lra
+    from .resources import reuse_bounded_master_scratch
     from .storage_budget import validate_storage_path,temporary_parent
     scratch=Path(scratch) if scratch is not None else temporary_parent()
     validate_storage_path(scratch)
@@ -305,6 +415,9 @@ def master(input_path,output_path,module,*,target_lufs=-14.,ceiling_db=-1.5,
     scratch.mkdir(parents=True,exist_ok=True)
     _validate_backend(module)
     source = FileAudio(input_path,block,mono_stereo=True)
+    source_channels = sf.info(source.path).channels
+    reuse = reuse_bounded_master_scratch(source.frames, source_channels,
+                                         bypass_highpass=bypass_highpass)
     def input_identity():
         value=source.path.stat()
         return value.st_dev,value.st_ino,value.st_size,value.st_mtime_ns
@@ -315,6 +428,22 @@ def master(input_path,output_path,module,*,target_lufs=-14.,ceiling_db=-1.5,
         raise ValueError('Invalid bounded mastering settings')
     output_path = Path(output_path)
     output_path.parent.mkdir(parents=True,exist_ok=True)
+    if replay_pcm:
+        from .stream_master_replay import measured_stages
+
+        with Readers() as readers:
+            source.readers = readers
+            guarded, result, lra_report = measured_stages(
+                source, module, source_channels=source_channels, target_lufs=target_lufs,
+                ceiling_db=ceiling_db, limiter_lookahead_ms=limiter_lookahead_ms,
+                bypass_highpass=bypass_highpass, lra_jobs=lra_jobs)
+            pcm = _stage_master(guarded, output_path, seed, input_identity, original_identity,
+                                maximum_master_bytes=maximum_master_bytes if compressed_pcm else None)
+        return result, dict(mode='bounded', block_frames=block, precision='float64',
+                            filter_and_limiter_state_preserved=True, highpass_bypassed=bypass_highpass,
+                            lra_parallelism=lra_report, reused_double_scratch=False,
+                            replayed_exact_stages=True, temporary_pcm_removed=True,
+                            **({'compressed_private_master': pcm} if compressed_pcm else {}))
     with tempfile.TemporaryDirectory(prefix='superdj-master-',dir=scratch) as temporary, Readers() as readers:
         source.readers=readers
         work = Path(temporary)
@@ -330,34 +459,61 @@ def master(input_path,output_path,module,*,target_lufs=-14.,ceiling_db=-1.5,
             lra = module._measure_lra(filtered,filtered.rate)
         gain_db = target_lufs-current
         gain = 10**(gain_db/20)
+        limited_path = filtered.path if reuse else work/'limited.wav'
         if int(source.rate*limiter_lookahead_ms/1000.)>0:
-            limited = lookahead(filtered,work/'limited.wav',work/'envelope.wav',module,
-                                gain,ceiling_db,limiter_lookahead_ms,100.)
+            limited = lookahead(filtered,limited_path,module,
+                                gain,ceiling_db,limiter_lookahead_ms,100.,inplace=reuse)
         else:
-            limited = reactive(filtered,work/'limited.wav',module,ceiling_db,gain=gain)
-        if filtered is not source:
+            limited = reactive(filtered,limited_path,module,ceiling_db,gain=gain,inplace=reuse)
+        if filtered is not source and not reuse:
             filtered.close();filtered.path.unlink()
         final_lufs = loudness(limited,module.pyln.Meter)
-        guarded = reactive(limited,work/'guarded.wav',module,ceiling_db,
-                           mono=sf.info(input_path).channels==1)
-        limited.close();limited.path.unlink()
+        guarded_path = limited.path if reuse else work/'guarded.wav'
+        guarded = reactive(limited,guarded_path,module,ceiling_db,
+                           mono=source_channels==1,inplace=reuse)
+        if not reuse:
+            limited.close();limited.path.unlink()
         peak = true_peak(guarded)
-        # Stage on the destination volume for atomic replacement after full write.
-        with tempfile.TemporaryDirectory(prefix='.superdj-master-',dir=output_path.parent) as stage:
-            staged = Path(stage)/'master.wav'
-            write_dithered(guarded,staged,seed=seed)
-            if (sf.info(staged).frames,sf.info(staged).channels)!=(source.frames,guarded.channels):
-                raise ValueError('Incomplete bounded master')
-            if input_identity()!=original_identity:
-                raise ValueError('Mastering input changed between bounded passes; previous output retained')
-            staged.replace(output_path)
+        _stage_master(guarded, output_path, seed, input_identity, original_identity)
     result = dict(original_lufs=original,final_lufs=final_lufs,gain_applied=gain_db,
                   final_peak=20*np.log10(peak) if peak>0 else float('-inf'))
     if lra is not None: result['lra']=lra
     return result,dict(mode='bounded',block_frames=block,precision='float64',
                        filter_and_limiter_state_preserved=True,highpass_bypassed=bypass_highpass,
-                       lra_parallelism=lra_report,
+                       lra_parallelism=lra_report,reused_double_scratch=reuse,
                        temporary_pcm_removed=True)
+
+
+def _stage_master(guarded, output_path, seed, input_identity, original_identity, *, maximum_master_bytes=None):
+    # Stage on the destination volume for atomic replacement after full write.
+    with tempfile.TemporaryDirectory(prefix='.superdj-master-', dir=output_path.parent) as stage:
+        compressed = maximum_master_bytes is not None
+        staged = Path(stage) / ('master.flac' if compressed else 'master.wav')
+        proof = None
+        if compressed:
+            from .storage_budget import StorageLimitError
+
+            with staged.open('xb+', buffering=0) as raw, _BoundedFlacOutput(raw, maximum_master_bytes) as output:
+                try:
+                    expected = write_dithered(guarded, output, seed=seed, compressed_pcm=True)
+                    output.flush()
+                except Exception as error:
+                    if output.exceeded:
+                        raise StorageLimitError('Compressed private master reached its admitted extent') from error
+                    raise
+                if output.exceeded:
+                    raise StorageLimitError('Compressed private master reached its admitted extent')
+            proof = _verify_private_master(staged, expected, frames=guarded.frames,
+                                           channels=guarded.channels, rate=guarded.rate)
+        else:
+            write_dithered(guarded, staged, seed=seed)
+        info = sf.info(staged)
+        if (info.frames, info.channels) != (guarded.frames, guarded.channels):
+            raise ValueError('Incomplete bounded master')
+        if input_identity() != original_identity:
+            raise ValueError('Mastering input changed between bounded passes; previous output retained')
+        staged.replace(output_path)
+        return proof
 
 
 # Audited upstream mastering revision and installed pyloudnorm 0.2.0.
