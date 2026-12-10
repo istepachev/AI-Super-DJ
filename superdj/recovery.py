@@ -199,11 +199,26 @@ def widen_sparse_rolling_pair(plan, records, failure, *, sample_rate, ffmpeg):
     preferences = candidate.get('mixing_preferences', {})
     options = {k: preferences[k] for k in ('target_play_seconds', 'maximum_play_seconds', 'allow_long_play')
                if k in preferences}
+    sections = plan['sections']
+    adjustable = {(pair[0], 'end'), (pair[1], 'start')}
+    ranges = {identity: {boundary: [section[boundary], section[boundary]]
+                         for boundary in ('start', 'end')
+                         if boundary in section and (identity, boundary) not in adjustable}
+              for identity, section in sections.items()}
     try:
         candidate = arrange_sync(candidate, records, sample_rate=sample_rate, ffmpeg=ffmpeg,
-                                 zhilin=candidate.get('style') == 'zhilin', prefer_native_fronts=True, **options)
+                                 zhilin=candidate.get('style') == 'zhilin', prefer_native_fronts=True,
+                                 section_ranges=ranges, **options)
     except CompactRouteRefusal:
         return None
+    for identity, section in candidate['sections'].items():
+        if section.get('predicted_chapter_seconds', 60) < 60 - 1e-6:
+            return None
+        # Planner-internal cue locks hold the same location during the search.
+        # Only user locks can bypass calibration of those automatic endpoints.
+        for boundary in ('start', 'end'):
+            flag = 'locked_' + boundary
+            section[flag] = sections[identity].get(flag, False)
     return candidate, {'changed_edge': pair, 'boundary': 'overlap_width',
                        'previous_bars': 8, 'selected_bars': 16, 'timing_or_pitch_threshold_changed': False}
 

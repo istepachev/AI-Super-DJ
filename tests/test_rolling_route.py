@@ -53,19 +53,25 @@ def test_rolling_folder_reorders_short_chapter_before_rendering(tmp_path):
 def test_sparse_pair_can_gain_common_beats_without_changing_user_locks(monkeypatch):
     observed = []
     def arrange(plan, records, **kwargs):
-        observed.append(plan)
+        observed.append(kwargs['section_ranges'])
+        for section in plan['sections'].values():
+            section.update(locked_start=True, locked_end=True)
         return plan
 
     monkeypatch.setattr('superdj.compact.arrange_sync', arrange)
     window = {'from': 'a', 'to': 'b', 'overlap_bars': 8, 'automatic_overlap_width': True,
               'cue_locks': {'outgoing_end_seconds': 180., 'incoming_start_seconds': 0.}}
     following = {'from': 'b', 'to': 'c', 'cue_locks': {'outgoing_end_seconds': 200.}}
-    plan = {'sections': {'a': {'locked_end': False}, 'b': {'locked_start': False}},
+    plan = {'sections': {'a': {'start': 0., 'end': 180., 'locked_end': False},
+                         'b': {'start': 0., 'end': 200., 'locked_start': False, 'locked_end': True}},
             'edges': [window, following]}
     evidence = TransitionFailure('a', 'b', 'sparse', {'stage': 'paired deck attack coverage'})
     replacement, details = widen_sparse_rolling_pair(plan, [], evidence, sample_rate=48000, ffmpeg=None)
     assert replacement['edges'][0]['overlap_bars'] == 16
     assert replacement['edges'][1] == following and plan['edges'][0] == window
+    assert observed == [{'a': {'start': [0., 0.]}, 'b': {'end': [200., 200.]}}]
+    assert replacement['sections']['a']['locked_start'] is False
+    assert replacement['sections']['b']['locked_end'] is True
     assert not details['timing_or_pitch_threshold_changed']
     manual = dict(plan, edges=[dict(window, automatic_overlap_width=False), following])
     assert widen_sparse_rolling_pair(manual, [], evidence, sample_rate=48000, ffmpeg=None) is None
