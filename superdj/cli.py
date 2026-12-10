@@ -189,7 +189,7 @@ def render(args, records=None, planned=None, prepared_data=None):
             beats = edge.get('overlap_beats') or edge.get('overlap_bars',32)*4
             expected -= shared_clock(by_id[edge['from']]['bpm'],by_id[edge['to']]['bpm'],beats,args.sample_rate)['duration_seconds']
         if expected>0:
-            if planned.get('programme_request'):
+            if rolling_storage or planned.get('programme_request'):
                 # The actual mastering admission runs after the verified
                 # premix and retirement of its reproducible deck artifacts.
                 admit_master(round(expected*args.sample_rate),args.sample_rate,check_storage=False, **compression)

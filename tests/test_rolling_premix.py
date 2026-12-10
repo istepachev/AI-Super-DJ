@@ -14,9 +14,15 @@ def test_rolling_premix_reads_back_before_retiring(tmp_path, bad_digest):
     rate = 48000
     track_paths = [tmp_path / f'track-{i:02d}-warped.wav' for i in (1, 2)]
     mix_path = tmp_path / 'verified-overlap-01.wav'
+    assessment = tmp_path/'percussion-01'/'own-view'
+    assessment.mkdir(parents=True)
+    estimated = assessment/'drums.wav'
+    notes = assessment/'analysis.json'
+    notes.write_text('{}', encoding='utf-8')
     rng = np.random.default_rng(42)
     mixed = rng.uniform(-0.2, 0.2, (256, 2)).astype('<f4')
     sf.write(mix_path, mixed, rate, subtype='FLOAT')
+    sf.write(estimated, mixed, rate, subtype='FLOAT')
     clips = []
     for i, path in enumerate(track_paths):
         samples = rng.uniform(-0.3, 0.3, (2048, 2)).astype('<f4')
@@ -45,6 +51,7 @@ def test_rolling_premix_reads_back_before_retiring(tmp_path, bad_digest):
         with pytest.raises(ValueError, match='readback differs'):
             run()
         assert mix_path.is_file() and track_paths[1].is_file()
+        assert estimated.is_file()
         assert not pcm.exists()
     else:
         rolling = run()
@@ -52,4 +59,5 @@ def test_rolling_premix_reads_back_before_retiring(tmp_path, bad_digest):
         assert rolling.digest.hexdigest() == expected.digest.hexdigest()
         np.testing.assert_array_equal(sf.read(pcm)[0], sf.read(reference)[0])
         assert not mix_path.exists() and not track_paths[1].exists()
+        assert not estimated.exists() and notes.is_file()
         assert clips[1]['set_start_frame'] == 2048 - len(mixed)

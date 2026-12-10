@@ -13,6 +13,20 @@ from .integrity import WitnessWriter
 _OWNED_DECK = re.compile(r'(?:track|voice)-[0-9]{2,}[-\w]*\.wav|verified-overlap-[0-9]{2,}\.wav')
 
 
+def _retire_wave(path):
+    stat = path.stat()
+    if path.resolve(strict=True) != path or stat.st_nlink != 1:
+        return 0
+    path.unlink()
+    return stat.st_size
+
+
+def _retire_percussion(root):
+    if not root.is_dir() or root.resolve(strict=True) != root:
+        return 0
+    return sum(_retire_wave(path) for path in root.rglob('*.wav') if path.is_file())
+
+
 def retire_refused_decks(directory):
     """Release reusable disk space after a fully refused rolling candidate."""
     from .storage_budget import validate_storage_path
@@ -20,10 +34,10 @@ def retire_refused_decks(directory):
     root = Path(directory).resolve(strict=True)
     validate_storage_path(root)
     for path in root.iterdir():
-        if not _OWNED_DECK.fullmatch(path.name) or not path.is_file():
-            continue
-        if path.resolve(strict=True) == path and path.stat().st_nlink == 1:
-            path.unlink()
+        if _OWNED_DECK.fullmatch(path.name) and path.is_file():
+            _retire_wave(path)
+        if re.fullmatch(r'percussion-[0-9]{2,}', path.name):
+            _retire_percussion(path)
 
 
 def _readback(path, start, frames, expected):
@@ -136,8 +150,7 @@ class RollingPremix:
             owned.append((overlap['path'], f'verified-overlap-{position:02d}.wav'))
         for value, name in owned:
             expected = self.directory / name
-            if value and Path(value) == expected and expected.resolve(strict=True) == expected:
-                info = expected.stat()
-                if info.st_nlink == 1:
-                    expected.unlink()
-                    self.retired_bytes += info.st_size
+            if value and Path(value) == expected:
+                self.retired_bytes += _retire_wave(expected)
+        if overlap:
+            self.retired_bytes += _retire_percussion(self.directory/f'percussion-{position:02d}')
