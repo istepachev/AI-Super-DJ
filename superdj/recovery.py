@@ -212,6 +212,9 @@ def render_with_recovery(plan, records, prepared, output, work, *, renderer=None
             history.append({'attempt':attempt+1,'from':error.outgoing,'to':error.incoming,
                 'reason':str(error),'evidence':error.evidence})
             write_json(work/'window_recovery.json', {'status':'searching','attempts':history})
+            if controls.get('rolling_storage'):
+                from .rolling_premix import retire_refused_decks
+                retire_refused_decks(directory)
             if attempt+1>=limit:
                 write_json(work/'window_recovery.json', {'status':'failed','attempts':history})
                 error.failed_candidate_plan=deepcopy(candidate)

@@ -2,11 +2,28 @@
 from hashlib import sha256
 from pathlib import Path
 import os
+import re
 
 import numpy as np
 import soundfile as sf
 
 from .integrity import WitnessWriter
+
+
+_OWNED_DECK = re.compile(r'(?:track|voice)-[0-9]{2,}[-\w]*\.wav|verified-overlap-[0-9]{2,}\.wav')
+
+
+def retire_refused_decks(directory):
+    """Release reusable disk space after a fully refused rolling candidate."""
+    from .storage_budget import validate_storage_path
+
+    root = Path(directory).resolve(strict=True)
+    validate_storage_path(root)
+    for path in root.iterdir():
+        if not _OWNED_DECK.fullmatch(path.name) or not path.is_file():
+            continue
+        if path.resolve(strict=True) == path and path.stat().st_nlink == 1:
+            path.unlink()
 
 
 def _readback(path, start, frames, expected):
