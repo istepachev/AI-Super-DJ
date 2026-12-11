@@ -176,6 +176,9 @@ def finish_checkpoint(receipt_path,*,bypass_highpass=None,replay_pcm=False,compr
                         bypass_highpass=bypass_highpass,replay_pcm=replay_pcm,**compression)
                 export_limit = {}
                 if compressed_pcm:
+                    proof = mastered.get('provenance', {}).get('bounded_master', {}).get('compressed_private_master')
+                    if proof:
+                        export_limit['compressed_master_proof'] = proof
                     from shutil import disk_usage
 
                     remaining = session.work_budget.maximum - session.work_budget.check()
@@ -191,6 +194,11 @@ def finish_checkpoint(receipt_path,*,bypass_highpass=None,replay_pcm=False,compr
                         ffprobe=options.get('ffprobe') or runtime.get('ffprobe','ffprobe'),
                         mp3=options['mp3'],overwrite=options.get('overwrite',False),**export_limit)
                 if compressed_pcm:
+                    # Promotion can share a verified inode. Release the private
+                    # name before the next accounting pass counts both names.
+                    final = Path(exports['flac']['path'])
+                    if final != master and final.parent == output and final.samefile(master):
+                        master.unlink()
                     session.check_storage()
                 manifest={'schema_version':1,'created_utc':datetime.now(timezone.utc).isoformat(),
                     'selection_and_analysis':records,'plan':plan,'preparation':prepared,'render':state['rendered'],

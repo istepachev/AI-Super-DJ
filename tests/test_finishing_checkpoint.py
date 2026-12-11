@@ -62,8 +62,8 @@ def test_changed_render_provenance_is_not_accepted(tmp_path):
     with pytest.raises(ValueError,match='metadata changed'):load_finishing_checkpoint(receipt)
 
 
-@pytest.mark.parametrize('fail',[False,True])
-def test_finishing_calls_no_source_or_render_stage_and_retains_input_on_failure(tmp_path,monkeypatch,fail):
+@pytest.mark.parametrize('fail,compressed',[(False,False),(True,False),(False,True)])
+def test_finishing_calls_no_source_or_render_stage_and_retains_input_on_failure(tmp_path,monkeypatch,fail,compressed):
     from superdj.checkpoints import finish_checkpoint
     work=tmp_path/'work';work.mkdir();fixture(work)
     for name,value in [('effective_records.json',[]),('effective_plan.json',{}),('prepared.json',{})]:
@@ -80,10 +80,19 @@ def test_finishing_calls_no_source_or_render_stage_and_retains_input_on_failure(
     def master(source,target,*args,**kwargs):
         seen.append('master')
         if fail:raise RuntimeError('simulated master process failure')
-        return {'path':str(target)}
+        result = {'path':str(target)}
+        if compressed:
+            target.write_bytes(b'verified export fixture')
+            result['provenance'] = {'bounded_master': {'compressed_private_master': {'witness': 1}}}
+        return result
     def finish(*args,**kwargs):
         seen.append('final_checks_and_export')
-        (output/'set.flac').write_bytes(b'verified export fixture')
+        if compressed:
+            assert kwargs['compressed_master_proof'] == {'witness': 1}
+            (output/'set.flac').hardlink_to(args[1])
+        else:
+            assert 'compressed_master_proof' not in kwargs
+            (output/'set.flac').write_bytes(b'verified export fixture')
         return {'verified':True},{'flac':{'path':str(output/'set.flac')}}
     monkeypatch.setattr('superdj.adapters.master_set',master)
     monkeypatch.setattr('superdj.finishing.finish_verified',finish)
@@ -94,7 +103,8 @@ def test_finishing_calls_no_source_or_render_stage_and_retains_input_on_failure(
         assert seen==['master']
         assert not json.loads(receipt.read_text())['delivered']
     else:
-        result=finish_checkpoint(receipt)
+        result=finish_checkpoint(receipt, replay_pcm=compressed, compressed_pcm=compressed)
+        assert (output/'set.flac').read_bytes()==b'verified export fixture'
         assert result['mastering']['rhythm_preservation']['verified']
         assert seen==['master','final_checks_and_export']
     assert load_finishing_checkpoint(receipt)['premix'].is_file()
