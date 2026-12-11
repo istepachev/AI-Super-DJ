@@ -1881,6 +1881,10 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
                     windows=[(role,w.clock) for role,w in (('head',head[identity]),('tail',tail[identity])) if w],limit=max_local_warp_change)
                 audit_warp_rates(clip['warp'],sample_rate,stage='final timed clip before overlap and delivery')
             _validate_playback_budget(clip, sections.get(identity) or {}, sample_rate)
+            if rolling_storage and allow_native_attack_preservation and not allow_pitch_changing_residual:
+                from .verified_integer_timing import tighten_deck
+                from .kick_grid import rendered_attack_audit as audit_deck
+                tighten_deck(clip, sample_rate, audit_deck)
             clips.append(clip)
             if start and position == start and deck_digest(clip) != rolling.frontier:
                 raise RenderError('Regenerated boundary deck differs from the accepted overlap')
