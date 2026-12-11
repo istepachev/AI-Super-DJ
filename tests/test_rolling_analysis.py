@@ -78,6 +78,68 @@ def test_rolling_preflight_accounts_for_live_decks_and_the_growing_set(tmp_path,
         resources.preflight(inputs * 3, rolling_storage=True, **controls)
 
 
+@pytest.mark.parametrize('fail', [False, True])
+def test_nested_recovery_uses_short_pair_paths_and_retires_them(tmp_path, monkeypatch, fail):
+    from superdj import percussion, stems
+    scratch = tmp_path / 's'
+    scratch.mkdir()
+    session = SimpleNamespace(root=scratch)
+    monkeypatch.setattr(execution, 'current', lambda: session)
+    monkeypatch.setattr(stems, 'configuration', lambda: {'include_drums': True, 'device': 'cpu'})
+    deep = tmp_path / ('long-' * 30) / 'alternative-1' / 'percussion-fronts-01-legacy-middle'
+    audit = deep / 'retained-power' / 'own-confirm-0'
+    captured = []
+
+    def separate(source, digest, cache, config, ffmpeg):
+        assert source.parent == cache and cache.parent == scratch
+        assert len(str(source)) < len(str(audit / source.name))
+        assert len(digest) == 64 and source.stem.endswith(digest)
+        captured.append(source)
+        if fail:
+            raise RuntimeError('interrupted estimate')
+        return {'drums_path': str(source), 'provenance': {'executed': True}}
+
+    monkeypatch.setattr(stems, 'separate', separate)
+    signal = np.random.default_rng(42).standard_normal((1024, 2)).astype('float32')
+    from contextlib import nullcontext
+    with pytest.raises(RuntimeError, match='interrupted') if fail else nullcontext():
+        with percussion.rolling_pair(deep):
+            result, _ = percussion.final_drum_estimates(signal, -signal, 44100, audit)
+            np.testing.assert_array_equal(result['drums_out'], signal)
+            np.testing.assert_array_equal(result['drums_in'], -signal)
+            assert all(p.exists() for p in captured)
+    assert captured and not any(p.exists() for p in captured)
+    assert not list(scratch.iterdir()) and percussion._rolling_pair.get() is None
+
+
+def test_clock_reuses_one_verified_drum_source_for_both_roles(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from superdj import source_clock
+    calls = []
+
+    @contextmanager
+    def live(record, directory, ffmpeg):
+        calls.append('open')
+        try:
+            yield {'vocal_stem': {'drums_path': str(tmp_path / 'actual.wav')}}
+        finally:
+            calls.append('release')
+
+    def measure(path, times, **kwargs):
+        calls.append((Path(path).name, int(times[0])))
+        return None
+
+    monkeypatch.setattr(rolling_stems, 'live_record', live)
+    monkeypatch.setattr(source_clock, 'calibrate_window', measure)
+    row = {'path': str(tmp_path / 'full.wav'), 'kick_evidence': {'head': {}, 'tail': {}},
+           'vocal_stem': {'rolling_stems': {'pcm': {'drums_path': 'expected'}}}}
+    def window(start):
+        return {'b': SimpleNamespace(times=np.arange(start, start + 5), clock={})}
+    source_clock.calibrate_render_windows({'b': row}, {}, ['b'], window(1), window(100),
+                                          {}, [], [], ffmpeg='ffmpeg', directory=tmp_path)
+    assert calls == ['open', ('actual.wav', 1), ('actual.wav', 100), 'release']
+
+
 @pytest.mark.parametrize('corrupt', [False, True])
 def test_promoted_flac_checked_against_pcm_before_encoding(tmp_path, monkeypatch, corrupt):
     samples = np.random.default_rng(9).integers(-8000, 8000, (2000, 2), dtype=np.int32) * 256

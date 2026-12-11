@@ -1794,7 +1794,11 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
         uses_drums = (transition['mode'] == 'beatmapped_bass_swap' and
                       (needs_handoff(clips[position-1].get('warp'), clip.get('warp'), style=plan.get('style','default'))
                        or transition.get('tempo_technique') == 'shared_phase_sync'))
-        value = produce() if rolling_storage else cached('overlap', {'outgoing': clips[position-1], 'incoming': clip,
+        def produce_pair():
+            from .percussion import rolling_pair
+            with rolling_pair(directory):
+                return produce()
+        value = produce_pair() if rolling_storage else cached('overlap', {'outgoing': clips[position-1], 'incoming': clip,
             'transition': transition, 'style': plan.get('style', 'default'), 'bass_hz': bass_hz,
             'sample_rate': sample_rate, 'decoder': render_controls['ffmpeg'],
             'allow_pitch_changing_residual':allow_pitch_changing_residual,

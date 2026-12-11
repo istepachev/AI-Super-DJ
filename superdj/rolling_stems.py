@@ -34,6 +34,10 @@ def _pcm_digest(path, stem):
 def _estimate(source, source_hash, directory, config, ffmpeg):
     validate_storage_path(directory)
     directory = Path(directory).resolve(strict=True)
+    session = current()
+    if session and not session.persistent:
+        directory = Path(session.root).resolve(strict=True)
+        validate_storage_path(directory)
     with TemporaryDirectory(prefix='source-stems-', dir=directory) as temp, decoded_scope():
         stem = separate(source, source_hash, Path(temp), config, ffmpeg)
         paths = ('path', 'drums_path') if config.get('include_drums') else ('path',)
