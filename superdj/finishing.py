@@ -56,8 +56,39 @@ def _promote(items, directory, overwrite):
         raise
 
 
+def _stage_compressed_master(master, stage, name, proof, rendered, ffmpeg, ffprobe):
+    """Witness the actual delivery against the PCM recorded before encoding."""
+    from .stream_master import _verify_private_master
+    from .quality import measure_audio
+
+    target = stage / f'{name}.flac'
+    try:
+        os.link(master, target)
+    except OSError:
+        # Cross-device and link-restricted filesystems use the bounded encoder.
+        return None
+    measured = measure_audio(target, ffmpeg=ffmpeg, ffprobe=ffprobe, log=stage / f'{name}_flac_qa.log')
+    if measured['true_peak_dbfs'] is None:
+        raise ValueError('Silent or invalid compressed master')
+    if measured['true_peak_dbfs'] > -1.0:
+        target.unlink()
+        return None
+    frames = rendered['total_frames']
+    if measured['decoded_samples'] != frames or proof['verified_frames'] != frames:
+        raise ValueError('Compressed delivery changed the number of decoded frames')
+    _verify_private_master(target, proof['pcm_s32le_sha256'], frames=frames,
+                           channels=rendered['channels'], rate=rendered['sample_rate'])
+    measured['export_gain_db'] = 0.0
+    measured['master_pcm_verification'] = {
+        'verified': True, 'frames': frames, 'exact_pcm': True, 'maximum_sample_error': 0.0,
+        'declared_gain_db': 0.0, 'pcm_s32le_sha256': proof['pcm_s32le_sha256'],
+        'comparison': 'every decoded sample against the pre-encoding PCM digest'}
+    return {'flac': measured}
+
+
 def finish_verified(reference, master, rendered, output, name, *, ffmpeg='ffmpeg',
-                    ffprobe='ffprobe', mp3=True, overwrite=False, parallel=None, maximum_flac_bytes=None):
+                    ffprobe='ffprobe', mp3=True, overwrite=False, parallel=None, maximum_flac_bytes=None,
+                    compressed_master_proof=None):
     from .storage import private_path
     from .integrity import verify_master_rhythm
     from .quality import export_audio
@@ -84,6 +115,11 @@ def finish_verified(reference, master, rendered, output, name, *, ffmpeg='ffmpeg
                 return verify_master_rhythm(reference, master, rendered)
         def encode():
             with phase('export_and_checks_wall'):
+                if compressed_master_proof and not mp3:
+                    ready = _stage_compressed_master(master, stage, name, compressed_master_proof,
+                                                     rendered, ffmpeg, ffprobe)
+                    if ready is not None:
+                        return ready
                 limits = ({'maximum_flac_bytes': maximum_flac_bytes}
                           if maximum_flac_bytes is not None else {})
                 return export_audio(master, stage, name, ffmpeg=ffmpeg, ffprobe=ffprobe, mp3=mp3, **limits)

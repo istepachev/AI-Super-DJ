@@ -1079,13 +1079,13 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
     from .audio import decoded_scope
 
     @decoded_scope()
-    def prepare_clip(position, identity, live_prepared=None):
+    def prepare_clip(position, identity, live_prepared=None, live_source=None):
         from copy import deepcopy
         transitions = deepcopy(transition_inputs)
         warnings = []
         warning_start = 0
         clips = []
-        record = by_id[identity]
+        record = live_source if live_source is not None else by_id[identity]
         from .stretch_backend import selected_backend,backend_arguments
         track_engine=selected_backend(record,rubberband_engine)
         track_profile=record.get('rubberband_profile_override')
@@ -1815,12 +1815,15 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
             'previous': {k:v for k,v in transition_inputs[position-1].items() if k!='difficult_transition'} if position else None,
             'next': {k:v for k,v in transition_inputs[position].items() if k!='difficult_transition'} if position < len(transitions) else None, 'controls': render_controls}
         try:
-            if rolling_storage and prepare_on_demand and identity not in prepared_files:
-                with prepare_on_demand(by_id[identity], directory) as live:
-                    result = prepare_clip(position, identity, live)
-                    result['clip']['rolling_preparation'] = live
-            elif rolling_storage:
-                result = prepare_clip(position, identity)
+            if rolling_storage:
+                from .rolling_stems import live_record
+                with live_record(by_id[identity], directory, ffmpeg) as source:
+                    if prepare_on_demand and identity not in prepared_files:
+                        with prepare_on_demand(source, directory) as live:
+                            result = prepare_clip(position, identity, live, source)
+                            result['clip']['rolling_preparation'] = live
+                    else:
+                        result = prepare_clip(position, identity, live_source=source)
             else:
                 result = cached('clip', dependencies, lambda: prepare_clip(position, identity), directory)
             return position, identity, result

@@ -107,11 +107,23 @@ def calibrate_render_windows(records, prepared, order, head, tail, sections, tra
                 transition=transitions[edge_index];prefix='incoming' if role=='head' else 'outgoing'
                 transition[prefix+'_native_clock']=preserved
                 continue
-            path=source.get('path') or item.get('drum_path') or stem.get('drums_path') or item['path']
-            origin=source.get('source_start_seconds',stem.get('drum_source_start_seconds',0.) if path!=item['path'] else 0.)
-            result=cached('native_clock',{'path':Path(path),'times':window.times,'origin':origin,
-                'band':source.get('attack_band_hz'),'front_policy':'coherent-earlier-front-v2','ffmpeg':str(ffmpeg)},
-                lambda:{'calibration':calibrate_window(path,window.times,source_origin=origin,band=source.get('attack_band_hz'),ffmpeg=ffmpeg)},directory)['calibration']
+            path = source.get('path') or item.get('drum_path') or stem.get('drums_path')
+            deferred = not path and 'drums_path' in stem.get('rolling_stems', {}).get('pcm', {})
+            path = path or item['path']
+            origin = source.get('source_start_seconds', stem.get('drum_source_start_seconds', 0.)
+                                if deferred or path != item['path'] else 0.)
+            def measure():
+                from .rolling_stems import live_record
+                if deferred:
+                    with live_record(record, directory, ffmpeg) as live:
+                        return {'calibration': calibrate_window(live['vocal_stem']['drums_path'], window.times,
+                            source_origin=origin, band=source.get('attack_band_hz'), ffmpeg=ffmpeg)}
+                return {'calibration': calibrate_window(path, window.times, source_origin=origin,
+                                                        band=source.get('attack_band_hz'), ffmpeg=ffmpeg)}
+            result = cached('native_clock', {'path': Path(path), 'times': window.times, 'origin': origin,
+                'band': source.get('attack_band_hz'), 'front_policy': 'coherent-earlier-front-v2',
+                'ffmpeg': str(ffmpeg), **({'stem': stem['rolling_stems']} if deferred else {})},
+                measure, directory)['calibration']
             if result is None:continue
             locked=section.get('locked_'+boundary)
             if locked is None:locked=(edges[edge_index].get('cue_locks') or {}).get(lock) is not None
