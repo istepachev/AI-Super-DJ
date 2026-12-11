@@ -1851,7 +1851,24 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
         raise ValueError('Rolling storage requires the persistent audio cache to be off')
     assembler = RollingPremix(temporary, directory, sample_rate, session, _copy_region) if rolling_storage else nullcontext()
     concurrent = session is not None and not rolling_storage
-    rendered = session.cpu_imap(render_one, enumerate(order)) if concurrent else map(render_one, enumerate(order))
+    start = 0
+    retry_keys = [None] * len(order)
+    last_warnings = ()
+    if rolling_storage:
+        from .rolling_prefix import active_prefix, dependency, deck_digest
+        prefix = active_prefix(prepared_files, prepare_on_demand)
+        if prefix is not None:
+            for i, key in enumerate(order):
+                retry_keys[i] = dependency(
+                    by_id[key], key, i, render_controls, plan.get('style'), plan.get('mixing_preferences'),
+                    prepare_on_demand.args, prepare_on_demand.keywords, sections.get(key),
+                    head[key], tail[key], reset_head.get(key), reset_tail.get(key), musical_caps[key],
+                    transition_inputs[max(0, i-1):i+1], edges[max(0, i-1):i+1])
+            start = assembler.resume(prefix, retry_keys, clips, transitions, overlap_files, warnings)
+            if start and progress:
+                progress(f'Read back {start} verified chapters, rechecking deck {start+1} before the next join')
+    items = enumerate(order[start:], start)
+    rendered = session.cpu_imap(render_one, items) if concurrent else map(render_one, items)
     with assembler as rolling, closing(rendered) if concurrent else nullcontext(rendered) as results:
         for position, identity, result in results:
             warnings.extend(result['warnings'])
@@ -1865,7 +1882,9 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
                 audit_warp_rates(clip['warp'],sample_rate,stage='final timed clip before overlap and delivery')
             _validate_playback_budget(clip, sections.get(identity) or {}, sample_rate)
             clips.append(clip)
-            if position:
+            if start and position == start and deck_digest(clip) != rolling.frontier:
+                raise RenderError('Regenerated boundary deck differs from the accepted overlap')
+            if position > start:
                 transitions[position-1].update(result['previous_transition'])
             if position < len(transitions):
                 transitions[position].update(result['next_transition'])
@@ -1873,18 +1892,21 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
                 from .kick_grid import validate_overlap_attacks
                 try:
                     validate_overlap_attacks(clips[-2:], [transitions[position-1]])
-                    overlap_files.append(prepare_overlap(position))
+                    if position > start:
+                        overlap_files.append(prepare_overlap(position))
                 except (ValueError, RenderError) as error:
                     from .transition_quality import TransitionFailure
                     if isinstance(error,TransitionFailure):
                         raise
                     edge = transitions[position-1]
                     raise TransitionFailure(edge['from'],edge['to'],str(error),getattr(error,'evidence',{})) from error
-            if rolling and position:
+            if rolling and position > start:
                 prior = position - 1
                 rolling.append(prior, clips[prior], sections.get(clips[prior]['id']) or {},
                                transitions[prior-1] if prior else None,
-                               transitions[prior]['overlap_frames'], overlap_files[prior-1] if prior else None)
+                               transitions[prior]['overlap_frames'], overlap_files[prior-1] if prior else None,
+                               key=retry_keys[prior], warnings=last_warnings)
+            last_warnings = result['warnings']
         from .kick_grid import validate_overlap_attacks
         try:
             validate_overlap_attacks(clips, transitions)
@@ -1946,7 +1968,8 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
                 "playtime_audit": playtime_audit,
                 "assembly_verification":{'verified':True,'pcm_sha256':dest.digest.hexdigest(),
                     'overlaps_verified':sum(bool(v) for v in overlap_files),'frames':dest.frames,
-                    **({'rolling_storage': True, 'retired_bytes': rolling.retired_bytes} if rolling else {})},
+                    **({'rolling_storage': True, 'retired_bytes': rolling.retired_bytes,
+                        'reused_verified_chapters': start} if rolling else {})},
                 "limits": {"max_musical_tempo_change": max_tempo_change,
                            "tempo_ramp_max_change": tempo_ramp_max_change,
                            "tempo_ramp_requested_output_seconds": tempo_ramp_seconds,
