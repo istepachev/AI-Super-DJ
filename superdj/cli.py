@@ -38,7 +38,8 @@ def analyze(args, on_analyzed=None):
         result = analyze_track(track["path"], track_id=track["id"], ffmpeg=args.ffmpeg,
             backend=args.backend, cache_dir=getattr(args, '_analysis_checkpoint', args.cache),
             checkpoint=args.checkpoint, device=args.device,
-            grid=overrides.get(track["id"]), allow_model_download=args.download_model)
+            grid=overrides.get(track["id"]), allow_model_download=args.download_model,
+            **({'rolling_stems': True} if getattr(args, 'rolling_storage', False) else {}))
         if track.get('playback_intent') is not None:
             from .playtime_policy import playback_intent
             result['playback_intent'] = playback_intent(track)
@@ -287,6 +288,11 @@ def render(args, records=None, planned=None, prepared_data=None):
     from .finishing import finish_verified
     print("Checking mastered rhythm and exporting verified FLAC/MP3 files", flush=True)
     export_limit = {}
+    if rolling_storage:
+        proof = mastered.get('provenance', {}).get('bounded_master', {}).get('compressed_private_master')
+        if proof:
+            export_limit['compressed_master_proof'] = proof
+            export_limit['consume_private_master'] = True
     if rolling_storage and current():
         from shutil import disk_usage
         from .storage_budget import StorageLimitError
@@ -300,7 +306,7 @@ def render(args, records=None, planned=None, prepared_data=None):
             premix, master_path, rendered, directory, args.name, ffmpeg=args.ffmpeg,
             ffprobe=args.ffprobe, mp3=not args.no_mp3, overwrite=args.overwrite, **export_limit)
     if rolling_storage:
-        master_path.unlink()
+        master_path.unlink(missing_ok=True)
     manifest = {"schema_version": 1, "created_utc": datetime.now(timezone.utc).isoformat(),
                 "selection_and_analysis": records, "plan": planned, "preparation": prepared,
                 "render": rendered, "mastering": mastered, "exports": exported,
@@ -710,6 +716,8 @@ def _main(argv=None):
     _playback_options(mp)
     _programme_options(mp)
     mp.add_argument('--allow-repeats',action='store_true',help='Explicitly allow previously used sources in automatic folder selection')
+    mp.add_argument('--require-unused-sources', action='store_true',
+                    help='Check a selected list against completed sets on admission and before publishing')
     mp.add_argument("--keep-order", action="store_true", help="Keep supplied file order")
     mp.add_argument("--output")
     mp.add_argument("--name")
@@ -909,7 +917,8 @@ def _main(argv=None):
             try:
                 with session.phase('analysis_wall'):
                     records = analyze(args, on_analyzed=pipeline.submit if pipeline else None)
-                if args.rolling_storage and args._require_unused_sources and args.mode == 'auto':
+                if (args.rolling_storage and args._require_unused_sources and args.mode == 'auto'
+                        and _playlist(args).get('selection') != 'all explicit supplied files retained'):
                     from .rolling_route import render_unused_folder
                     return render_unused_folder(args, records, planner=plan, renderer=render)
                 with session.phase('planning_wall'):

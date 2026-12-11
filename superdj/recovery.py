@@ -224,6 +224,12 @@ def widen_sparse_rolling_pair(plan, records, failure, *, sample_rate, ffmpeg):
 
 
 def render_with_recovery(plan, records, prepared, output, work, *, renderer=None, maximum_attempts=3, **controls):
+    from .rolling_prefix import local_retries
+    with local_retries(controls.get('rolling_storage')):
+        return _render_attempts(plan, records, prepared, output, work, renderer, maximum_attempts, controls)
+
+
+def _render_attempts(plan, records, prepared, output, work, renderer, maximum_attempts, controls):
     from .render import render_plan,SourceWindowError
     from .storage import write_json
     renderer = renderer or render_plan

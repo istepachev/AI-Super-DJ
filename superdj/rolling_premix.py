@@ -111,8 +111,19 @@ class RollingPremix:
         self.digest = sha256()
         self.retired_bytes = 0
         self.created = False
+        self.prefix = self.frontier = None
+        self.chapters = []
+        self.start = 0
+
+    def resume(self, prefix, keys, clips, transitions, blends, warnings):
+        self.prefix = prefix
+        if prefix is not None:
+            self.start = prefix.restore(self, keys, clips, transitions, blends, warnings)
+        return self.start
 
     def __enter__(self):
+        if self.created:
+            return self
         # Exclusive creation protects an existing render after a retry.
         with self.path.open('xb+') as raw:
             self.created = True
@@ -123,9 +134,14 @@ class RollingPremix:
 
     def __exit__(self, exc_type, *_):
         if exc_type is not None and self.created:
-            self.path.unlink(missing_ok=True)
+            from .transition_quality import TransitionFailure
+            if (self.prefix is not None and issubclass(exc_type, TransitionFailure)
+                    and len(self.chapters) >= 2):
+                self.prefix.hold(self)
+            else:
+                self.path.unlink(missing_ok=True)
 
-    def append(self, position, clip, section, edge, outgoing, overlap):
+    def append(self, position, clip, section, edge, outgoing, overlap, *, key=None, warnings=()):
         incoming = edge['overlap_frames'] if edge else 0
         added = clip['output_frames'] - outgoing
         if self.session:
@@ -146,6 +162,10 @@ class RollingPremix:
         if overlap:
             _readback(self.path, self.frames, incoming, overlap['pcm_sha256'])
         self.digest, self.frames = combined.digest, combined.frames
+        if self.prefix is not None:
+            from .rolling_prefix import Chapter, deck_digest
+            self.chapters.append(Chapter(key, clip, edge, overlap, self.digest.copy(),
+                                         self.frames, deck_digest(clip), tuple(warnings)))
         owned = [(clip['audio_path'], f'track-{position+1:02d}-warped.wav'),
                  (clip.get('aligned_vocal_path'), f'voice-{position+1:02d}.wav')]
         if overlap:

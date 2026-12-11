@@ -176,6 +176,10 @@ def finish_checkpoint(receipt_path,*,bypass_highpass=None,replay_pcm=False,compr
                         bypass_highpass=bypass_highpass,replay_pcm=replay_pcm,**compression)
                 export_limit = {}
                 if compressed_pcm:
+                    proof = mastered.get('provenance', {}).get('bounded_master', {}).get('compressed_private_master')
+                    if proof:
+                        export_limit['compressed_master_proof'] = proof
+                        export_limit['consume_private_master'] = True
                     from shutil import disk_usage
 
                     remaining = session.work_budget.maximum - session.work_budget.check()
