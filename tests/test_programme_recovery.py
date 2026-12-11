@@ -296,3 +296,36 @@ def test_make_surface_forwards_explicit_opt_in(monkeypatch,tmp_path):
     result=cli.main(['make',str(tmp_path),'--duration-seconds','7200','--reserve-count','6','--max-chapter-exceptions','4','--style','zhilin','--harmonic-mode','mood'])
     assert result=='make' and len(values)==1
     request=programme.request_from_args(values[0]);assert request.target_count==34 and request.reserves==6 and request.max_exceptions==4
+
+
+def test_exhausted_opening_matches_only_its_original_three_decks(tmp_path):
+    records=rows(tmp_path, 'abcde')
+    plan=fake_plan(run_args(tmp_path), records, route={})
+    a,b,c,d,e=plan['order']
+    journal={'status':'failed','attempts':[
+        {'attempt':1,'from':b,'to':c,'selection':{'changed_track':b,'boundary':'end',
+                                                 'new_section':[0.,232.]}},
+        {'attempt':2,'from':a,'to':b}]}
+    assert programme._exhausted_opening(plan,journal,(a,b))
+    key=programme._physical(plan,records,48000,(a,b))
+    changed=deepcopy(plan)
+    changed['order']=[a,b,c,e,d]
+    changed['edges']=[{'from':x,'to':y,'overlap_bars':16} for x,y in zip(changed['order'],changed['order'][1:])]
+    assert programme._physical(changed,records,48000,(a,b))==key
+    changed['sections'][c]['start']+=1/48000
+    assert programme._physical(changed,records,48000,(a,b))!=key
+    assert not programme._exhausted_opening(plan,dict(journal,status='searching'),(a,b))
+    journal['attempts'][0]['selection']['changed_track']=c
+    assert not programme._exhausted_opening(plan,journal,(a,b))
+
+
+def test_two_refused_openings_try_a_third_candidate_but_keep_local_fallback(tmp_path):
+    records=rows(tmp_path, 'abcde')
+    plan=fake_plan(run_args(tmp_path),records,route={})
+    order=tuple(plan['order'])
+    a,b,c=order[:3]
+    proposal=programme._Proposal(order,avoid=((c,b),))
+    choices=programme._proposals_after(proposal,plan,records,{r['id']:r for r in records},
+        set(order),(),{'fixed_order':None,'automatic_selection':False},failure_pair=(a,b))
+    assert choices[0].avoid==((c,b),(a,b))
+    assert any(option.avoid==((a,b),) for option in choices)

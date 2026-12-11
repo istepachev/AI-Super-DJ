@@ -435,6 +435,31 @@ def _physical(plan,records,rate,pair=None):
                     'failed_pair':[_source_identity(by_id[k]) for k in pair] if pair else None})
 
 
+def _exhausted_opening(plan, journal, pair):
+    """Only reuse a complete failed search confined to the same opening decks.
+
+    The final alternative may have a different CUE or stretch profile. Recording
+    only that last state would let a shuffle of the distant suffix replay the
+    entire failed search. A different neighbour or local clock is a fresh trial.
+    """
+    opening = tuple(plan['order'][:3])
+    attempts = journal.get('attempts') or []
+    if (journal.get('status') != 'failed' or not attempts or opening[:2] != pair
+            or (attempts[-1].get('from'), attempts[-1].get('to')) != pair
+            or attempts[-1].get('selection')):
+        return False
+    local_edges = set(zip(opening, opening[1:]))
+    for index, event in enumerate(attempts, 1):
+        if event.get('attempt') != index or (event.get('from'), event.get('to')) not in local_edges:
+            return False
+        if index < len(attempts):
+            selection = event.get('selection') or {}
+            if (selection.get('changed_track') not in pair
+                    or selection.get('boundary') not in ('start', 'end', 'backend_profile')):
+                return False
+    return True
+
+
 def _recovery_states(plan,records,journal,failed_pair):
     """Replay persisted native *proposals* for exact refusal identity; retain
     only earlier choices with evidence of a later passing prefix for planning.
@@ -635,6 +660,14 @@ def _proposals_after(proposal,plan,records,by_id,required,user_pairs,request,*,f
                 reason='adaptive ordinary chapter target for approximate duration')
     if len(actual_pair)==2:
         if avoid:
+            # Prefer a new neighbour over alternating between two exhausted
+            # openings. Keep the original single-edge alternatives available:
+            # a different adjacent window may still make either pair valid.
+            if current[:2] == actual_pair and proposal.avoid and actual_pair not in proposal.avoid:
+                previous = tuple(edge for edge in proposal.avoid if edge[1] == actual_pair[1])
+                if previous:
+                    add(current, avoid=(*previous, actual_pair),
+                        reason='try another incoming context after repeated opening refusals')
             add(current,reason='same-source suffix reordering after finite pair refusal')
             if prefix:add(current,prefix=(),reason='same-source global reordering')
         else:
@@ -978,6 +1011,8 @@ def recover_programme(args,records,playlist,request,*,planner,renderer,prepare,g
             full=getattr(error,'failed_candidate_plan',full);full_rows=getattr(error,'failed_candidate_records',full_rows)
             if pair[0] in full['order'] and pair[1] in full['order']:
                 refused_contexts.add(_physical(full,full_rows,rate,pair))
+                if _exhausted_opening(plan, journal, pair):
+                    refused_contexts.add(_physical(plan,trial_rows,rate,pair))
             refused_programmes.add(physical)
             note(stage='finite_musical_refusal',attempt=attempt,pair=list(pair),owner=error.evidence.get('failed_track'),
                  reason=str(error),physical=physical,journal=str(journal_path) if journal else None)
