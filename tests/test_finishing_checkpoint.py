@@ -89,7 +89,8 @@ def test_finishing_calls_no_source_or_render_stage_and_retains_input_on_failure(
         seen.append('final_checks_and_export')
         if compressed:
             assert kwargs['compressed_master_proof'] == {'witness': 1}
-            (output/'set.flac').hardlink_to(args[1])
+            assert kwargs['consume_private_master'] is True
+            args[1].rename(output/'set.flac')
         else:
             assert 'compressed_master_proof' not in kwargs
             (output/'set.flac').write_bytes(b'verified export fixture')

@@ -47,11 +47,16 @@ def test_metadata_batch_scans_for_each_block_not_for_each_known_record(tmp_path,
     root=tmp_path/'work';root.mkdir();budget=WorkBudget(64*1024**2,[root])
     # Seed the owned cross-process lock, then count only actual batch checks.
     budget.write_metadata(root/'initial.json',{'n':0})
-    scans=[];original=budget_module.tree_bytes
+    import os
+    module, name = budget_module, 'tree_bytes'
+    if os.name == 'nt':
+        from superdj import windows_storage_scan
+        module, name = windows_storage_scan, 'windows_tree_bytes'
+    scans=[];original=getattr(module, name)
     def scan(path):
         scans.append(Path(path))
         return original(path)
-    monkeypatch.setattr(budget_module,'tree_bytes',scan)
+    monkeypatch.setattr(module, name, scan)
     monkeypatch.setattr(budget_module,'METADATA_BATCH_BYTES',90)
     rows=[(root/f'{i}.json',{'x':'a'*25}) for i in range(5)]
     assert budget.write_metadata_batch(rows)==5

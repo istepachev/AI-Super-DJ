@@ -56,28 +56,39 @@ def _promote(items, directory, overwrite):
         raise
 
 
-def _stage_compressed_master(master, stage, name, proof, rendered, ffmpeg, ffprobe):
+def _stage_compressed_master(master, stage, name, proof, rendered, ffmpeg, ffprobe, *, consume=False):
     """Witness the actual delivery against the PCM recorded before encoding."""
     from .stream_master import _verify_private_master
     from .quality import measure_audio
 
     target = stage / f'{name}.flac'
-    try:
-        os.link(master, target)
-    except OSError:
-        # Cross-device and link-restricted filesystems use the bounded encoder.
-        return None
-    measured = measure_audio(target, ffmpeg=ffmpeg, ffprobe=ffprobe, log=stage / f'{name}_flac_qa.log')
+    source = Path(master)
+    if consume:
+        # A session-owned master is disposable, but keep its original name
+        # through all checks. A second link would be counted twice at phase exit.
+        if source.stat().st_dev != stage.stat().st_dev:
+            return None
+    else:
+        try:
+            os.link(source, target)
+        except OSError:
+            return None
+        source = target
+    measured = measure_audio(source, ffmpeg=ffmpeg, ffprobe=ffprobe, log=stage / f'{name}_flac_qa.log')
     if measured['true_peak_dbfs'] is None:
         raise ValueError('Silent or invalid compressed master')
     if measured['true_peak_dbfs'] > -1.0:
-        target.unlink()
+        if not consume:
+            target.unlink()
         return None
     frames = rendered['total_frames']
     if measured['decoded_samples'] != frames or proof['verified_frames'] != frames:
         raise ValueError('Compressed delivery changed the number of decoded frames')
-    _verify_private_master(target, proof['pcm_s32le_sha256'], frames=frames,
+    _verify_private_master(source, proof['pcm_s32le_sha256'], frames=frames,
                            channels=rendered['channels'], rate=rendered['sample_rate'])
+    if consume:
+        os.rename(source, target)
+        measured['path'] = str(target)
     measured['export_gain_db'] = 0.0
     measured['master_pcm_verification'] = {
         'verified': True, 'frames': frames, 'exact_pcm': True, 'maximum_sample_error': 0.0,
@@ -88,7 +99,7 @@ def _stage_compressed_master(master, stage, name, proof, rendered, ffmpeg, ffpro
 
 def finish_verified(reference, master, rendered, output, name, *, ffmpeg='ffmpeg',
                     ffprobe='ffprobe', mp3=True, overwrite=False, parallel=None, maximum_flac_bytes=None,
-                    compressed_master_proof=None):
+                    compressed_master_proof=None, consume_private_master=False):
     from .storage import private_path
     from .integrity import verify_master_rhythm
     from .quality import export_audio
@@ -108,6 +119,13 @@ def finish_verified(reference, master, rendered, output, name, *, ffmpeg='ffmpeg
                 and not policy['constrained']
                 and (session is None or session.cpu_jobs >= 2))
     parallel = admitted if parallel is None else bool(parallel) and admitted
+    if consume_private_master:
+        if mp3 or not compressed_master_proof or Path(master).suffix.lower() != '.flac':
+            raise ValueError('Private master transfer requires a proven FLAC-only export')
+        if Path(master).resolve() == (output / f'{name}.flac').resolve():
+            raise ValueError('Private master must differ from the final output')
+        # The rhythm reader must have closed its handle before the rename.
+        parallel = False
     with tempfile.TemporaryDirectory(prefix='.superdj-export-', dir=output) as temporary:
         stage = Path(temporary)
         def rhythm():
@@ -117,7 +135,7 @@ def finish_verified(reference, master, rendered, output, name, *, ffmpeg='ffmpeg
             with phase('export_and_checks_wall'):
                 if compressed_master_proof and not mp3:
                     ready = _stage_compressed_master(master, stage, name, compressed_master_proof,
-                                                     rendered, ffmpeg, ffprobe)
+                                                     rendered, ffmpeg, ffprobe, consume=consume_private_master)
                     if ready is not None:
                         return ready
                 limits = ({'maximum_flac_bytes': maximum_flac_bytes}
@@ -136,6 +154,8 @@ def finish_verified(reference, master, rendered, output, name, *, ffmpeg='ffmpeg
                 session.count('parallel_master_check_exports')
         else:
             checked = rhythm()
+            if checked.get('verified') is not True:
+                raise ValueError('Master rhythm verification did not pass')
             exports = encode()
         if checked.get('verified') is not True:
             raise ValueError('Master rhythm verification did not pass')

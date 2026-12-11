@@ -141,7 +141,8 @@ def test_clock_reuses_one_verified_drum_source_for_both_roles(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize('corrupt', [False, True])
-def test_promoted_flac_checked_against_pcm_before_encoding(tmp_path, monkeypatch, corrupt):
+@pytest.mark.parametrize('transfer', [False, True])
+def test_promoted_flac_checked_against_pcm_before_encoding(tmp_path, monkeypatch, corrupt, transfer):
     samples = np.random.default_rng(9).integers(-8000, 8000, (2000, 2), dtype=np.int32) * 256
     digest = sha256(samples.astype('<i4').tobytes()).hexdigest()
     if corrupt:
@@ -157,14 +158,16 @@ def test_promoted_flac_checked_against_pcm_before_encoding(tmp_path, monkeypatch
 
     def finish():
         return finishing.finish_verified('premix', master, rendered, output, 'test', mp3=False,
-                                         parallel=False, compressed_master_proof=proof)
+                                         parallel=transfer, compressed_master_proof=proof, consume_private_master=transfer)
 
     if corrupt:
         with pytest.raises(ValueError, match='quantized PCM'):
             finish()
         assert not (output / 'test.flac').exists()
+        assert master.exists()
     else:
         _, exports = finish()
-        master.unlink()
+        assert master.exists() is not transfer
+        master.unlink(missing_ok=True)
         assert exports['flac']['master_pcm_verification']['pcm_s32le_sha256'] == digest
         np.testing.assert_array_equal(sf.read(output / 'test.flac', dtype='int32')[0], samples)
