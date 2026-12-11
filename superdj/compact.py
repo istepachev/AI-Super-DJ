@@ -21,6 +21,31 @@ class CompactRouteRefusal(RenderError):
         self.unsupported_auto_sources = tuple(unsupported_auto_sources)
 
 
+def _front_support(cumulative, first, last):
+    """Rank observed source windows. Only the rendered PCM can pass the mix gate."""
+    count = int(cumulative[last] - cumulative[first])
+    interior = int(last-first)
+    hits = np.flatnonzero(np.diff(cumulative[first:last+1]))
+    longest = int(np.diff(np.r_[-1, hits, interior]).max()-1)
+    # Interior only: neither boundary is an independent attack witness.
+    width = min(15, interior)
+    local = cumulative[first+width:last+1:4] - cumulative[first:last-width+1:4]
+    weakest = int(min(local.min(), cumulative[last]-cumulative[last-width]))
+    return dict(native_primary_count=count, native_interior_count=interior,
+                native_longest_gap=longest, native_weakest_local_count=weakest)
+
+
+def _window_risk(evidence):
+    if 'native_primary_count' not in evidence:
+        return 0.
+    count = evidence['native_primary_count']
+    interior = evidence['native_interior_count']
+    # Prefer contiguous evidence even with a high aggregate hit count.
+    local = max(0, 4-evidence['native_weakest_local_count'])/4
+    gap = max(0, evidence['native_longest_gap']-8)/8
+    return max(0., 1-count/max(8., .65*interior), local, gap)
+
+
 def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_seconds=None,
                  target_play_seconds=210., maximum_play_seconds=300.,
                  minimum_play_seconds=60., sample_rate=48000, zhilin=False, ffmpeg=None,
@@ -70,7 +95,10 @@ def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_second
             source = confirmed_record(row)
             if source:
                 times = np.asarray(source['corrected_beats_seconds'])
-                support = [item['source_primary_observed'] for item in source['observations']]
+                from .native_onset_grid import CLOCK_TOLERANCE_SECONDS
+                support = [bool(item['source_primary_observed'] and
+                                abs(item.get('raw_front_offset_seconds', 0.) or 0.) <= CLOCK_TOLERANCE_SECONDS)
+                           for item in source['observations']]
                 native_fronts[row['id']] = times, np.r_[0, np.cumsum(support)]
 
     def candidates(identity, count, native=False):
@@ -117,8 +145,7 @@ def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_second
                     times, cumulative = witness
                     first = np.searchsorted(times, window.times[0]+1/sample_rate)
                     last = np.searchsorted(times, window.times[-1]-1/sample_rate)
-                    evidence['native_primary_count'] = int(cumulative[last]-cumulative[first])
-                    evidence['native_interior_count'] = int(last-first)
+                    evidence.update(_front_support(cumulative, first, last))
                 choices.append((float(window.times[0]), float(window.times[-1]), i, evidence))
             except RenderError:
                 continue
@@ -265,11 +292,7 @@ def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_second
                       for w in tails}
         def missing_fronts(window):
             evidence = window[3]
-            count = evidence.get('native_primary_count')
-            if count is None:
-                return 0.
-            target = max(8., .45*evidence['native_interior_count'])
-            return max(0., 1-count/target)
+            return _window_risk(evidence)
 
         head_penalty = {tuple(w[:2]): missing_fronts(w) for w in heads}
         tail_penalty = {tuple(w[:2]): missing_fronts(w) for w in tails}
@@ -339,7 +362,9 @@ def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_second
                                      for window in (head, tail))
                     weak_windows = sum(penalty > 0 for penalty in
                         (head_penalty[(start, core_start)], tail_penalty[(core_end, end)]))
-                    choice_rank = (chapter < minimum_play_seconds - 1e-6, few_fronts, weak_windows, *choice_rank)
+                    outside = chapter_budget and not low <= chapter <= high
+                    choice_rank = (chapter < minimum_play_seconds - 1e-6, few_fronts, outside,
+                                   weak_windows, *choice_rank)
                 if best is None or choice_rank < best_rank:
                     best, best_rank = choice, choice_rank
         selection_cache[cache_key] = best
@@ -365,6 +390,10 @@ def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_second
         play_floor = min(low, duration)
         missing += max(0, play_floor - selection[7])
         missing += max(0, selection[7]-high)
+        if prefer_native_fronts and chapter_budget:
+            # Search the existing shorter, legal automatic widths if they
+            # remove a local hole. Explicit widths and boundaries stay fixed.
+            missing += sum(_window_risk(window[3]) for window in selection[5:7])
         return missing
 
     for _ in range(len(counts) * 3 + 1):

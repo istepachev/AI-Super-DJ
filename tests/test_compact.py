@@ -342,3 +342,38 @@ def test_minimum_repeat_can_use_earlier_stable_body_when_exit_annotations_disagr
     assert result['sections']['a']['predicted_play_seconds']>=120
     assert sf.info(prepared['a']['path']).frames==len(audio)+round(edit['added_seconds']*sr)
     np.testing.assert_array_equal(sf.read(source,dtype='float32')[0],audio)
+
+
+def test_dense_overall_but_missing_a_local_block():
+    from superdj.compact import _front_support, _window_risk
+
+    even = [int(i % 4 != 2) for i in range(127)]
+    sparse = [1] * sum(even) + [0] * (len(even)-sum(even))
+    evidence = [_front_support(np.r_[0, np.cumsum(mask)], 0, len(mask)) for mask in (even, sparse)]
+    a, b = evidence
+    assert a['native_primary_count'] == b['native_primary_count']
+    assert _window_risk(a) == 0 < _window_risk(b)
+    assert b['native_weakest_local_count'] == 0
+    assert _window_risk({}) == 0
+
+
+def test_local_gap_changes_only_free_windows(monkeypatch):
+    from superdj import native_onset_grid
+
+    rows = [record('a', 280), record('b', 280)]
+    beats = rows[1]['beats']
+    observed = [not (12 <= i < 24) for i in range(len(beats))]
+    monkeypatch.setattr(native_onset_grid, 'confirmed_record', lambda row: {
+        'corrected_beats_seconds': beats,
+        'observations': [{'source_primary_observed': hit} for hit in observed],
+    } if row['id'] == 'b' else None)
+    plan = plan_tracks(rows, mode='fixed')
+    plan['edges'][0]['overlap_bars'] = 16
+    limits = {'b': {'start_choices': [.25, 50.25]}}
+    result = arrange_sync(plan, rows, prefer_native_fronts=True, section_ranges=limits)
+    assert result['sections']['b']['start'] == 50.25
+    assert result['edges'][0]['overlap_bars'] == 16
+    plan['edges'][0]['cue_locks'] = {'incoming_start_seconds': .25}
+    locked = arrange_sync(plan, rows, prefer_native_fronts=True, section_ranges=limits)
+    assert locked['sections']['b']['start'] == .25
+    assert locked['sections']['b']['head_local_evidence']['native_longest_gap'] == 12
