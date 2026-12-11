@@ -43,7 +43,11 @@ def _window_risk(evidence):
     # Prefer contiguous evidence even with a high aggregate hit count.
     local = max(0, 4-evidence['native_weakest_local_count'])/4
     gap = max(0, evidence['native_longest_gap']-8)/8
-    return max(0., 1-count/max(8., .65*interior), local, gap)
+    # A directly observed early/late front is stronger contrary evidence
+    # than a gap. Prefer a different legal section before decoding the pair.
+    # This never rejects a locked section or changes the measured source.
+    disputed = evidence.get('native_disputed_count', 0)
+    return max(0., 1-count/max(8., .65*interior), local, gap) + min(3, disputed)
 
 
 def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_seconds=None,
@@ -99,7 +103,9 @@ def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_second
                 support = [bool(item['source_primary_observed'] and
                                 abs(item.get('raw_front_offset_seconds', 0.) or 0.) <= CLOCK_TOLERANCE_SECONDS)
                            for item in source['observations']]
-                native_fronts[row['id']] = times, np.r_[0, np.cumsum(support)]
+                disputed = [bool(item['source_primary_observed'] and not ok)
+                            for item, ok in zip(source['observations'], support)]
+                native_fronts[row['id']] = times, np.r_[0, np.cumsum(support)], np.r_[0, np.cumsum(disputed)]
 
     def candidates(identity, count, native=False):
         key = identity, count, native
@@ -142,10 +148,11 @@ def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_second
                     continue
                 witness = native_fronts.get(row['id'])
                 if witness is not None:
-                    times, cumulative = witness
+                    times, cumulative, disputed = witness
                     first = np.searchsorted(times, window.times[0]+1/sample_rate)
                     last = np.searchsorted(times, window.times[-1]-1/sample_rate)
                     evidence.update(_front_support(cumulative, first, last))
+                    evidence['native_disputed_count'] = int(disputed[last] - disputed[first])
                 choices.append((float(window.times[0]), float(window.times[-1]), i, evidence))
             except RenderError:
                 continue

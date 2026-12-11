@@ -377,3 +377,30 @@ def test_local_gap_changes_only_free_windows(monkeypatch):
     locked = arrange_sync(plan, rows, prefer_native_fronts=True, section_ranges=limits)
     assert locked['sections']['b']['start'] == .25
     assert locked['sections']['b']['head_local_evidence']['native_longest_gap'] == 12
+
+
+@pytest.mark.parametrize('bad_beat,offset,expected', [(22, .00331, 1), (22, -.00331, 1),
+                                                     (22, .003, 0), (0, .009, 0), (64, .009, 0)])
+def test_conflicting_native_evidence_ranks_free_windows_only(monkeypatch, bad_beat, offset, expected):
+    from superdj import native_onset_grid
+    from superdj.compact import _window_risk
+
+    rows = [record('a', 280), record('b', 280)]
+    beats = rows[1]['beats']
+    observations = [dict(source_primary_observed=True, raw_front_offset_seconds=offset if i == bad_beat else 0.)
+                    for i in range(len(beats))]
+    monkeypatch.setattr(native_onset_grid, 'confirmed_record', lambda row: {
+        'corrected_beats_seconds': beats, 'observations': observations,
+    } if row['id'] == 'b' else None)
+    plan = plan_tracks(rows, mode='fixed')
+    plan['edges'][0]['overlap_bars'] = 16
+    limits = {'b': {'start_choices': [.25, 50.25]}}
+    result = arrange_sync(plan, rows, prefer_native_fronts=True, section_ranges=limits)
+    if expected:
+        assert result['sections']['b']['start'] == 50.25
+    plan['edges'][0]['cue_locks'] = {'incoming_start_seconds': .25}
+    locked = arrange_sync(plan, rows, prefer_native_fronts=True, section_ranges=limits)
+    assert locked['sections']['b']['start'] == .25
+    evidence = locked['sections']['b']['head_local_evidence']
+    assert evidence['native_disputed_count'] == expected
+    assert (_window_risk(evidence) > 0) == bool(expected)
