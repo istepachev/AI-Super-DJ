@@ -3,6 +3,7 @@ import unittest
 
 import numpy as np
 
+from superdj.sample_locked_deck import locate_preserved_attack, lock_attack_samples
 from superdj.subdivision_timing import align_eighths, measure_eighths, paired_eighths
 
 
@@ -32,15 +33,6 @@ def fixture(rate, reverse=False, swing=0, layer=False):
     return src, dst, quarters, controls, offsets
 
 
-def transport(pcm, rate, anchors, **kwargs):
-    # Test double only for the isolated transport contract.
-    (s, t), = anchors
-    pad = round(rate*.025)
-    out = pcm.copy()
-    out[t-pad:t+pad] = pcm[s-pad:s+pad]
-    return out, []
-
-
 class SubdivisionTests(unittest.TestCase):
     def test_both_ramps_stereo_and_leading_layer(self):
         for rate in (44100, 48000):
@@ -55,10 +47,15 @@ class SubdivisionTests(unittest.TestCase):
                     self.assertEqual(rows[-1]["method"], "unknown_phase")
                     self.assertIsNone(rows[-1]["offset"])
                     self.assertNotEqual(frames[2], round((frames[0]+frames[4])/2))
-                    result, edits = align_eighths(dst, rows, frames, rate, transport)
+                    result, edits = align_eighths(dst, rows, frames, rate, lock_attack_samples)
                     self.assertEqual(len(edits), sum(bool(s) for s in offsets[:-1]))
                     self.assertTrue(np.array_equal(result[frames[-5]:], dst[frames[-5]:]))
                     self.assertTrue(np.array_equal(original, dst))
+                    for row in rows[:-1]:
+                        target = row["target"]
+                        start = target + row["offset"]
+                        reference = dst[start-350:start+350]
+                        self.assertEqual(locate_preserved_attack(result, reference, target, 500), target)
                     for j, k in enumerate(frames):
                         if j % 4 != 2:
                             self.assertTrue(np.array_equal(result[k-500:k+500], dst[k-500:k+500]))
@@ -77,7 +74,7 @@ class SubdivisionTests(unittest.TestCase):
         for other in (swing, empty):
             left, right = paired_eighths(rows, other)
             for table in (left, right):
-                y, edits = align_eighths(dst, table, frames, 44100, transport)
+                y, edits = align_eighths(dst, table, frames, 44100, lock_attack_samples)
                 self.assertEqual(edits, [])
                 self.assertTrue(np.array_equal(y, dst))
         self.assertEqual(rows[0]["offset"], -169)
