@@ -6,6 +6,7 @@ import numpy as np
 from superdj.sample_locked_deck import locate_preserved_attack, lock_attack_samples
 from superdj.subdivision_timing import align_eighths, measure_eighths, paired_eighths
 from superdj.subdivision_timing import _consistent_lag, align_review_grid, measure_review_grid, review_eighth_pairs
+from superdj.subdivision_timing import review_grid_offsets
 
 
 def fixture(rate, reverse=False, swing=0, layer=False):
@@ -35,6 +36,81 @@ def fixture(rate, reverse=False, swing=0, layer=False):
 
 
 class SubdivisionTests(unittest.TestCase):
+    def test_large_native_displacement_needs_explicit_review_and_stable_lag(self):
+        src, dst, q, frames, off = fixture(44100, swing=-383)
+        default = measure_review_grid(src, dst, q, frames, 120, 44100)
+        with self.assertRaises(ValueError):
+            align_review_grid(dst, default, frames, [2], 44100, lock_attack_samples)
+        rows = measure_review_grid(src, dst, q, frames, 120, 44100, recover_repeats=[2])
+        self.assertTrue(rows[2]["consistent_lag"])
+        self.assertEqual(rows[2]["offset"], off[0])
+        result, _ = align_review_grid(dst, rows, frames, [2], 44100, lock_attack_samples)
+        post = measure_review_grid(src, result, q, frames, 120, 44100, recover_repeats=[2])
+        self.assertEqual(post[2]["offset"], 0)
+        self.assertEqual(rows[2]["source_front"], post[2]["source_front"])
+        self.assertEqual(post[6], default[6])
+        with self.assertRaises(ValueError):
+            measure_review_grid(src, dst, q, frames, 120, 44100, recover_repeats=[4])
+
+    def test_solo_offset_is_visible_without_an_opposite_attack(self):
+        src, dst, q, frames, _ = fixture(44100)
+        a = measure_review_grid(src, dst, q, frames, 120, 44100)
+        b = measure_review_grid(src*0, dst*0, q, frames, 120, 44100)
+        self.assertIsNone(review_eighth_pairs(a, b)[2]["a_minus_b"])
+        self.assertEqual(review_grid_offsets(a, [10, 26, 46]), {10: -110})
+        self.assertFalse(review_grid_offsets(b, [10]))
+        with self.assertRaises(ValueError):
+            review_grid_offsets(a, [50])
+        y, _ = align_review_grid(dst, a, frames, [10], 44100, lock_attack_samples)
+        checked = measure_review_grid(src, y, q, frames, 120, 44100)
+        self.assertEqual(checked[10]["offset"], 0)
+        self.assertEqual(checked[14]["offset"], a[14]["offset"])
+
+    def test_accent_change_can_bound_a_search_but_cannot_supply_a_hit(self):
+        src, dst, q, frames, off = fixture(44100)
+        for row in q[6:]:
+            row["source_front"] += 46
+        self.assertEqual(measure_eighths(src, dst, q, frames, 120, 44100)[5]["method"], "unknown_phase")
+        observed = measure_review_grid(src, dst, q, frames, 120, 44100)
+        self.assertEqual(observed[22]["offset"], off[5])
+        self.assertIsNone(observed[46]["offset"])
+        self.assertIsNone(measure_review_grid(src, dst*0, q, frames, 120, 44100)[22]["offset"])
+        for row in q[6:]:
+            row["competing_offset"] = 46
+        self.assertIsNone(measure_review_grid(src, dst, q, frames, 120, 44100)[22]["offset"])
+
+    def test_recover_masked_repeat_requires_other_bars_and_a_real_transfer(self):
+        rng = np.random.default_rng(815)
+        rate = 44100
+        frames = np.rint(rate*(.1 + np.arange(81)/8)).astype(int)
+        q = [dict(index=i, target=int(k), source_front=int(k), offset=0, method="bright")
+             for i, k in enumerate(frames[:-1:4])]
+        src = np.zeros((frames[-1]+rate, 2), np.float32)
+        dst = np.zeros_like(src)
+        pulse = rng.normal(0, .057, (860, 2))
+        slot = 38
+        t = frames[slot]
+        for x in frames[2::4]:
+            src[x+11:x+871] = pulse
+            dst[x+174:x+1034] = pulse
+        bed = rng.normal(0, .09, (4000, 2))
+        src[t-2000:t+2000] += bed
+        dst[t-1837:t+2163] += bed
+
+        def audit(audio):
+            return measure_review_grid(src, audio, q, frames, 120, rate, recover_repeats=[slot])
+
+        self.assertIsNone(measure_review_grid(src, dst, q, frames, 120, rate)[slot]["offset"])
+        a = audit(dst)
+        self.assertEqual(a[slot]["offset"], 174)
+        self.assertGreaterEqual(a[slot]["supporting_bars"], 3)
+        y, _ = align_review_grid(dst, a, frames, [slot], rate, lock_attack_samples)
+        self.assertEqual(audit(y)[slot]["offset"], 0)
+        y[t-2000:t+2000] = 0
+        self.assertIsNone(audit(y)[slot]["offset"])
+        src[frames[12*4]:] = 0
+        self.assertIsNone(audit(dst)[slot]["offset"])
+
     def test_competing_attack_cannot_certify_a_weak_match(self):
         rng = np.random.default_rng(16)
         for rate in (44100, 48000):

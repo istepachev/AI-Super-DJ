@@ -6,7 +6,7 @@ import numpy as np
 from .source_deck_fronts import _bright, _change, _match, _transport
 
 
-def _native_middle(observations, i, period, rate):
+def _phase_votes(observations, i, period):
     """Project nearby *measured* native attacks. Alternate accents can differ."""
     votes = []
     for row in observations[max(0, i-8):i+9]:
@@ -16,6 +16,11 @@ def _native_middle(observations, i, period, rate):
             continue
         x = row["index"] - i - .5
         votes.append((x, s - x * period))
+    return votes
+
+
+def _native_middle(observations, i, period, rate):
+    votes = _phase_votes(observations, i, period)
     # First try all neighbouring beats. With alternating kicks and claps,
     # use a stable phase of the same metrical position as the left beat.
     for group in (votes, [v for v in votes if int(v[0]+.5) % 2 == 0]):
@@ -234,7 +239,23 @@ def _consistent_lag(src, dst, s, lag, rate):
     return strong >= 3
 
 
-def measure_review_grid(source, deck, quarters, controls, native_bpm, rate):
+def _review_middle(quarters, i, period, rate):
+    """Use a bounded search centre when two nearby accent patterns alternate."""
+    votes = _phase_votes(quarters, i, period)
+    if len(votes) < 4:
+        return None
+    x, y = np.array(votes).T
+    centre = np.median(y)
+    # A short change of instrumentation can move the accent by about 1 ms.
+    # This centre cannot certify an onset. Require evidence on both sides.
+    keep = abs(y-centre) <= .00115*rate
+    if (keep.sum() < max(4, .70*len(votes)) or not np.any(x[keep] < 0)
+            or not np.any(x[keep] > 0)):
+        return None
+    return int(round(centre))
+
+
+def measure_review_grid(source, deck, quarters, controls, native_bpm, rate, *, recover_repeats=()):
     """Audit each interior sixteenth, including displaced and single-deck hits.
 
     An observed attack isn't permission to quantize it. Keep the two offsets
@@ -246,6 +267,9 @@ def measure_review_grid(source, deck, quarters, controls, native_bpm, rate):
     step = rate*60/native_bpm/4
     rows = {}
     for i, mid in enumerate(middle):
+        middle_frame = mid.get("source_mid")
+        if middle_frame is None:
+            middle_frame = _review_middle(quarters, i, step*4, rate)
         parts = (0, 1, 2, 3) if (i > 0 and quarters[i]["offset"] is None
                                   and quarters[i]["method"] == "unobserved") else (1, 2, 3)
         for part in parts:
@@ -253,9 +277,9 @@ def measure_review_grid(source, deck, quarters, controls, native_bpm, rate):
             k = int(frames[slot])
             row = dict(slot=slot, target=k, offset=None, method="unknown_phase")
             rows[slot] = row
-            if "source_mid" not in mid:
+            if middle_frame is None:
                 continue
-            centre = round(mid["source_mid"] + (part-2)*step)
+            centre = round(middle_frame + (part-2)*step)
             row.update(source_centre=centre, method="insufficient_context")
             if min(centre, len(source)-centre, k, len(deck)-k) < radius:
                 continue
@@ -288,7 +312,13 @@ def measure_review_grid(source, deck, quarters, controls, native_bpm, rate):
             # Confirm the physical change point in the stored deck, even
             # when the source itself was a few milliseconds off the grid.
             found = _review_front(_change(deck[position-radius:position+radius]), part, rate)
-            if found is None or abs(found-radius) > round(.00023*rate):
+            if ("source_mid" not in mid and correlation >= .90
+                    and _consistent_lag(src, dst, s, lag, rate)):
+                # In a layered hit the deck detector can pick a later edge.
+                # Seven consistent template lengths locate the source front.
+                offset = lag
+                row.update(consistent_lag=True)
+            elif found is None or abs(found-radius) > round(.00023*rate):
                 quiet = _quiet_match(src, dst, s, rate)
                 if not quiet or quiet[0] != s:
                     continue
@@ -300,7 +330,108 @@ def measure_review_grid(source, deck, quarters, controls, native_bpm, rate):
                 row["consistent_lag"] = _consistent_lag(src, dst, s, lag, rate)
             row.update(method="observed", offset=offset,
                        added_offset=offset-round((s-radius)*(int(frames[4*i+4])-int(frames[4*i]))/(4*step)))
+    for slot in sorted(set(recover_repeats)):
+        if type(slot) is not int or slot not in rows or not slot % 4:
+            raise ValueError("Invalid repeat search slot")
+        row = rows[slot]
+        # A strongly displaced native accent needs independent confirmation
+        # before it can be selected in a straightened review.
+        if (row["method"] in ("observed", "unconfirmed_transfer")
+                and round(.007*rate) < abs(row["native_offset"]) <= round(.009*rate)
+                and row.get("correlation", 0) >= .9):
+            c, k = row["source_centre"], row["target"]
+            s, lag = radius+row["native_offset"], row["matched_offset"]
+            if _consistent_lag(_change(source[c-radius:c+radius]),
+                               _change(deck[k-radius:k+radius]), s, lag, rate):
+                # Use the same physical reference on both reads, even if a
+                # neighbouring level change becomes visible after the edit.
+                row.update(consistent_lag=True, method="observed", offset=lag)
+                i = slot//4
+                span = int(frames[4*i+4])-int(frames[4*i])
+                row["added_offset"] = lag-round(row["native_offset"]*span/(4*step))
+        recovered = _repeated_review_front(source, deck, rows, slot, rate)
+        if recovered:
+            i = slot//4
+            span = int(frames[4*i+4])-int(frames[4*i])
+            recovered["added_offset"] = recovered["offset"]-round(recovered["native_offset"]*span/(4*step))
+            rows[slot] = recovered
     return rows
+
+
+def _repeated_review_front(source, deck, rows, slot, rate):
+    """Locate a masked attack using clear, independently measured repetitions.
+
+    Vote in the source at two time scales, then match the winning transient
+    in the deck at three lengths. Deck edits must not change the native vote.
+    Only direct observations from other bars can serve as references.
+    """
+    row = rows[slot]
+    if (not slot % 4 or row["slot"] != slot or row["offset"] is not None
+            or row["method"] not in ("unobserved", "unconfirmed_transfer")):
+        return None
+    centre, target = row["source_centre"], row["target"]
+    reach, pre, sep = (round(t*rate) for t in (.012, .0007, .00045))
+    radius = round(.035*rate)
+    src = _change(source[centre-radius:centre+radius])
+    dst = _change(deck[target-radius:target+radius])
+    if (len(src) != 2*radius or len(dst) != 2*radius or not np.isfinite(src).all()
+            or not np.isfinite(dst).all()):
+        raise ValueError("Invalid repeat search window")
+    refs = [t for d, t in rows.items() if d % 4 == slot % 4 and d//16 != slot//16
+            and t["method"] == "observed" and t.get("correlation", 0) >= .80
+            and t.get("source_front") is not None and not t.get("supporting_bars")]
+    if len(refs) < 3:
+        return None
+
+    def consensus(seconds):
+        size = round(seconds*rate)
+        votes = []
+        for ref in refs:
+            pos = ref["source_front"]
+            template = _change(source[pos-pre-1:pos+size])[1:]
+            if len(template) != size+pre:
+                continue
+            a, score, other = _match(src[radius-reach-pre:radius+reach+size], template, sep)
+            if abs(a-reach) > round(.007*rate) or score < .28 or score < other+.075:
+                continue
+            votes.append((a-reach, ref["slot"]//16))
+        if not votes:
+            return None
+        a, bars = np.array(votes).T
+        tol = max(2, round(.00022*rate))
+        keep = abs(a-np.median(a)) <= tol
+        if keep.sum() < .72*len(a) or len(set(bars[keep])) < 3:
+            return None
+        return int(round(np.median(a[keep]))), set(bars[keep])
+
+    for lengths in ((.008, .0111), (.0027, .00445)):
+        first = consensus(lengths[0])
+        if first is None:
+            continue
+        second = consensus(lengths[1])
+        if second is None:
+            continue
+        a, bars = first
+        u, others = second
+        count = len(bars & others)
+        if count < 3 or abs(a-u) > round(.00014*rate):
+            continue
+        native = int(round((a+u)/2))
+        scores = []
+        for size in (round(.004*rate), round(.011*rate), round(.015*rate)):
+            point = radius+native
+            pos, score, other = _match(dst[radius-reach-pre:radius+reach+size],
+                                       src[point-pre:point+size], sep)
+            if not scores:
+                actual = pos-reach
+            if pos in (0, 2*reach) or abs(pos-reach-actual) > 2 or score < .65 or score < other+.15:
+                break
+            scores.append(score)
+        if len(scores) == 3 and max(scores) >= .78:
+            return dict(row, method="repeat", source_front=centre+native,
+                        native_offset=native, offset=actual, matched_offset=pos-reach,
+                        correlation=round(min(scores), 6), supporting_bars=count)
+    return None
 
 
 def review_eighth_pairs(left, right):
@@ -318,6 +449,22 @@ def review_eighth_pairs(left, right):
         delta = a-b if a is not None and b is not None else None
         pairs.append(dict(slot=slot, a=a, b=b, a_minus_b=delta))
     return pairs
+
+
+def review_grid_offsets(rows, slots):
+    """Report each deck's outstanding offsets, even for an unpaired attack.
+
+    The result is a diagnostic. Check the evidence and select corrections
+    separately for each deck. Consult the rows for unmeasured positions.
+    """
+    offsets = {}
+    for slot in slots:
+        if type(slot) is not int or slot not in rows or rows[slot]["slot"] != slot:
+            raise ValueError("Missing or mismatched review control")
+        offset = rows[slot]["offset"]
+        if offset is not None and offset != 0:
+            offsets[slot] = offset
+    return offsets
 
 
 def align_review_grid(deck, rows, controls, selected, rate, lock_samples):
@@ -340,13 +487,17 @@ def align_review_grid(deck, rows, controls, selected, rate, lock_samples):
             raise ValueError("Only reviewed controls may move")
         row = rows[slot]
         offset, k = row["offset"], int(frames[slot])
-        verified = (row["method"] == "observed" if slot % 4 else
-                    row["method"] == "recovered_quarter" and row.get("bidirectional"))
+        repeat = row["method"] == "repeat" and row.get("supporting_bars", 0) >= 3
+        if slot % 4:
+            verified = row["method"] == "observed" or repeat
+        else:
+            verified = row["method"] == "recovered_quarter" and row.get("bidirectional")
+        limit = .009 if (slot % 4 and row.get("consistent_lag") and row["correlation"] >= .9) else .007
         if (row["slot"] != slot or row["target"] != k or not verified
                 or type(offset) is not int or abs(offset) > round(.012*rate)
                 or not (.65 <= row["correlation"] <= 1.)
-                or (row["correlation"] < .80 and not row.get("consistent_lag"))
-                or abs(row["native_offset"]) > round(.007*rate)
+                or (row["correlation"] < .80 and not (row.get("consistent_lag") or repeat))
+                or abs(row["native_offset"]) > round(limit*rate)
                 or abs(offset-row["matched_offset"]) > round(.00023*rate)):
             raise ValueError("A requested edit lacks a verified source and deck onset")
         if offset == 0:
