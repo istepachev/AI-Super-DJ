@@ -106,6 +106,36 @@ def _recur(frames, sources, rate):
     return families
 
 
+def _repeated_edge(native, seeds, i, rate):
+    """Distinguish a small precursor from the repeated attack in the source."""
+    s = seeds[i]
+    pre, post = round(.0011*rate), round(.0073*rate)
+    radius = round(.0022*rate)
+    tol = round(.00018*rate)
+    span = native[i][s-pre-radius:s+post+radius]
+    matches = []
+    for j in sorted(seeds, key=lambda n: abs(n-i)):
+        if abs(i-j) > 40 or j//4 == i//4:
+            continue
+        t = seeds[j]
+        pos, score, other = _match(span, native[j][t-pre:t+post], round(.0005*rate))
+        if score >= .55 and score >= other + .15:
+            matches.append((pos-radius, j//4))
+    if len(matches) < 8:
+        return None
+    shift = int(round(np.median([lag for lag, _ in matches])))
+    group = [bar for lag, bar in matches if abs(lag-shift) <= tol]
+    if (shift <= round(.00035*rate) or shift >= radius or
+            len(set(group)) < 3 or len(group) < .80*len(matches)):
+        return None
+    # A shift is admissible only when the recurrent waveform is stronger
+    # than the preceding click and an independently matching deck exists.
+    power = np.mean(native[i]**2, axis=1)
+    if np.mean(power[s+shift:s+2*shift]) <= 2*np.mean(power[s:s+shift]):
+        return None
+    return s+shift, len(set(group))
+
+
 def _masked_transfer(src, dst, seeds, native, index, onset, rate):
     """Short attack under a changing background: cross-bar and mid-band checks."""
     from scipy.signal import butter, sosfiltfilt
@@ -297,6 +327,18 @@ def measure_deck_fronts(source, deck, source_frames, deck_frames, rate, primary=
             lag = event[0]-radius
         else:
             row['support'] = masked[i][1]
+        if i in seeds and row['offset'] is None:
+            repeated = _repeated_edge(native, seeds, i, rate)
+            if repeated is not None:
+                refined, bars = repeated
+                confirmation = _transport(src, dst, refined, rate)
+                if (confirmation and abs(confirmation[0]) <= round(.010*rate)
+                        and abs(confirmation[0]-fit[0]-(refined-s)) <= round(.00015*rate)):
+                    row.update(method='recurring_after_precursor', offset=confirmation[0],
+                               source_front=int(source_frames[i])+refined-radius, supporting_bars=bars,
+                               correlation=round(confirmation[1], 6), matched_offset=confirmation[0],
+                               precursor_offset=lag)
+                    continue
         # Never move an independent kick to a competing hat or snare.
         if row['offset'] is not None and abs(lag-row['offset']) > round(.00035*rate):
             row['competing_offset'] = lag

@@ -87,6 +87,25 @@ class FrontTests(unittest.TestCase):
         self.assertEqual(rows[6]['method'], 'recurring')
         self.assertEqual(rows[6]['offset'], 119)
 
+    def test_precursor_is_not_the_recurring_edge(self):
+        sr = 44100
+        rng = np.random.default_rng(128)
+        src = np.arange(5000, 5000+16*6000, 6000)
+        dst = src+500
+        a = np.zeros((16*6000+6000, 2), dtype=np.float32)
+        b = a.copy()
+        sample = rng.choice([-.16, .16], size=(820, 2))
+        for i, (s, t) in enumerate(zip(src, dst)):
+            a[s:s+820] += sample
+            if i == 5:
+                a[s-56:s] = rng.choice([-.075, .075], size=(56, 2))
+            b[t-1600+302:t+1600+302] = a[s-1600:s+1600]
+        row = measure_deck_fronts(a, b, src, dst, sr)[5]
+        self.assertEqual(row['method'], 'recurring_after_precursor')
+        self.assertEqual(row['offset'], 302)
+        self.assertEqual(row['precursor_offset'], 246)
+        self.assertEqual(row['source_front'], src[5])
+
     def test_duplicated_attacks_cannot_resolve_a_unique_match(self):
         a, b, src, dst = sequence(44100, [-380])
         t = dst[0]
