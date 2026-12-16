@@ -1,0 +1,107 @@
+"""Synthetic stereo sources with known, deliberately displaced offbeats."""
+import unittest
+
+import numpy as np
+
+from superdj.subdivision_timing import align_eighths, measure_eighths, paired_eighths
+
+
+def fixture(rate, reverse=False, swing=0, layer=False):
+    rng = np.random.default_rng(945)
+    n = 12
+    phase = np.arange(n*4+1)/4
+    bend = (-1 if reverse else 1)*.003
+    controls = np.rint(rate*(.1 + .48*phase + bend*phase**2)).astype(int)
+    quarters = [dict(index=i, target=int(t), offset=0, source_front=round(rate*(.1+.5*i)),
+                     method="bright") for i, t in enumerate(controls[:-1:4])]
+    src = np.zeros((rate*7, 2), dtype=np.float32)
+    dst = np.zeros_like(src)
+    offsets = [-169, 438, -110, -13, 96, 64, 0, 7, 130, -26, 4, -90]
+    for i, (q, target) in enumerate(zip(quarters, controls[2::4])):
+        a = q["source_front"] + rate//4 + swing
+        b = target + offsets[i]
+        for track, t in [(src, q["source_front"]), (dst, q["target"])]:
+            track[t:t+24, :] = .12
+        noise = rng.choice([-.06, .06], size=round(.018*rate))
+        if layer:
+            noise[round(.003*rate):round(.0064*rate)] = 0
+            noise[round(.0064*rate):] *= 5
+        stereo = np.column_stack((noise, -noise))
+        src[a:a+len(noise)] = stereo
+        dst[b:b+len(noise)] = stereo
+    return src, dst, quarters, controls, offsets
+
+
+def transport(pcm, rate, anchors, **kwargs):
+    # Test double only for the isolated transport contract.
+    (s, t), = anchors
+    pad = round(rate*.025)
+    out = pcm.copy()
+    out[t-pad:t+pad] = pcm[s-pad:s+pad]
+    return out, []
+
+
+class SubdivisionTests(unittest.TestCase):
+    def test_both_ramps_stereo_and_leading_layer(self):
+        for rate in (44100, 48000):
+            for reverse in (True, False):
+                for layer in (False, True):
+                    src, dst, q, frames, offsets = fixture(rate, reverse, layer=layer)
+                    original = dst.copy()
+                    rows = measure_eighths(src, dst, q, frames, 120, rate)
+                    self.assertEqual([r["offset"] for r in rows[:-1]], offsets[:-1])
+                    # The end of the clip is a boundary without a measured
+                    # quarter to the right. Do not extrapolate evidence.
+                    self.assertEqual(rows[-1]["method"], "unknown_phase")
+                    self.assertIsNone(rows[-1]["offset"])
+                    self.assertNotEqual(frames[2], round((frames[0]+frames[4])/2))
+                    result, edits = align_eighths(dst, rows, frames, rate, transport)
+                    self.assertEqual(len(edits), sum(bool(s) for s in offsets[:-1]))
+                    self.assertTrue(np.array_equal(result[frames[-5]:], dst[frames[-5]:]))
+                    self.assertTrue(np.array_equal(original, dst))
+                    for j, k in enumerate(frames):
+                        if j % 4 != 2:
+                            self.assertTrue(np.array_equal(result[k-500:k+500], dst[k-500:k+500]))
+                    checked = measure_eighths(src, result, q, frames, 120, rate)
+                    self.assertTrue(all(r["offset"] == 0 for r in checked[:-1]))
+                    self.assertIsNone(checked[-1]["offset"])
+
+    def test_swing_missing_and_unpaired_do_not_move(self):
+        src, dst, q, frames, _ = fixture(44100, swing=240)
+        swing = measure_eighths(src, dst, q, frames, 120, 44100)
+        self.assertTrue(all(r["method"] == "native_displacement" for r in swing[:-1]))
+        self.assertIsNone(swing[-1]["offset"])
+        src, _, _, _, _ = fixture(44100)
+        rows = measure_eighths(src, dst, q, frames, 120, 44100)
+        empty = measure_eighths(src*0, dst, q, frames, 120, 44100)
+        for other in (swing, empty):
+            left, right = paired_eighths(rows, other)
+            for table in (left, right):
+                y, edits = align_eighths(dst, table, frames, 44100, transport)
+                self.assertEqual(edits, [])
+                self.assertTrue(np.array_equal(y, dst))
+        self.assertEqual(rows[0]["offset"], -169)
+
+    def test_alternating_phase_and_inadequate_evidence(self):
+        src, dst, q, frames, offsets = fixture(44100)
+        for row in q[1::2]:
+            row["source_front"] -= 265
+        rows = measure_eighths(src, dst, q, frames, 120, 44100)
+        self.assertEqual(rows[4]["offset"], offsets[4])
+        for row in q:
+            row["competing_offset"] = 20
+        rows = measure_eighths(src, dst, q, frames, 120, 44100)
+        self.assertTrue(all(r["offset"] is None for r in rows))
+
+    def test_corrupt_clocks_transfer_and_audio_fail_closed(self):
+        src, dst, q, frames, _ = fixture(44100)
+        rows = measure_eighths(src, dst, q, frames, 120, 44100)
+        with self.assertRaises(ValueError):
+            measure_eighths(src, dst, q, frames+1, 120, 44100)
+        with self.assertRaises(ValueError):
+            paired_eighths(rows, [*rows[:-1], dict(rows[-1], target=2)])
+        with self.assertRaises(ValueError):
+            align_eighths(dst, rows, frames, 44100, lambda x, *a, **k: (x, []))
+        dst[frames[2]] = np.nan
+        with self.assertRaises(ValueError):
+            measure_eighths(src, dst, q, frames, 120, 44100)
