@@ -5,6 +5,7 @@ import numpy as np
 
 from superdj.sample_locked_deck import locate_preserved_attack, lock_attack_samples
 from superdj.subdivision_timing import align_eighths, measure_eighths, paired_eighths
+from superdj.subdivision_timing import _consistent_lag, align_review_grid, measure_review_grid, review_eighth_pairs
 
 
 def fixture(rate, reverse=False, swing=0, layer=False):
@@ -34,6 +35,95 @@ def fixture(rate, reverse=False, swing=0, layer=False):
 
 
 class SubdivisionTests(unittest.TestCase):
+    def test_competing_attack_cannot_certify_a_weak_match(self):
+        rng = np.random.default_rng(16)
+        for rate in (44100, 48000):
+            source = np.zeros((3400, 2))
+            deck = np.zeros_like(source)
+            mid = len(deck)//2
+            pulse = rng.normal(0, .03, (640, 2))
+            source[mid:mid+len(pulse)] = pulse
+            deck[mid-380:mid-380+len(pulse)] = pulse
+            self.assertTrue(_consistent_lag(source, deck, mid, -380, rate))
+            self.assertFalse(_consistent_lag(source, deck, mid, -370, rate))
+            # A second identical front makes the short templates ambiguous
+            # even if a longer template could distinguish the tails.
+            deck[mid+330:mid+330+140] = pulse[:140]
+            self.assertFalse(_consistent_lag(source, deck, mid, -380, rate))
+
+    def test_native_displacement_does_not_hide_added_error(self):
+        for rate in (44100, 48000):
+            for reverse in (False, True):
+                src, dst, q, frames, off = fixture(rate, reverse, swing=-170)
+                rows = measure_review_grid(src, dst, q, frames, 120, rate)
+                self.assertEqual(rows[10]["native_offset"], -170)
+                self.assertEqual(rows[10]["offset"], off[2])
+                self.assertGreater(rows[10]["added_offset"], 0)
+                frozen, edits = align_review_grid(dst, rows, frames, [], rate, lock_attack_samples)
+                self.assertTrue(np.array_equal(frozen, dst))
+                self.assertFalse(edits)
+                out, edits = align_review_grid(dst, rows, frames, [10], rate, lock_attack_samples)
+                checked = measure_review_grid(src, out, q, frames, 120, rate)
+                self.assertEqual(checked[10]["offset"], 0)
+                self.assertTrue(np.array_equal(out[:edits[0]["start"]], dst[:edits[0]["start"]]))
+                self.assertTrue(np.array_equal(out[edits[0]["end"]:], dst[edits[0]["end"]:]))
+                self.assertEqual(checked[14]["offset"], off[3])
+                pairs = review_eighth_pairs(rows, checked)
+                self.assertEqual(len(pairs), len(q))
+                self.assertEqual(pairs[2]["a_minus_b"], off[2])
+                self.assertIsNone(pairs[-1]["a_minus_b"])
+
+    def test_sixteenths_on_both_sides_of_the_same_eighth(self):
+        rate = 44100
+        src, dst, q, frames, _ = fixture(rate)
+        rng = np.random.default_rng(42)
+        for slot, lag in [(9, 422), (11, -338)]:
+            p = rng.choice([-.12, .12], size=(680, 2))
+            start = round(q[2]["source_front"]+(slot-8)*rate/8)+160
+            src[start:start+len(p)] = p
+            dst[frames[slot]+lag:frames[slot]+lag+len(p)] = p
+        rows = measure_review_grid(src, dst, q, frames, 120, rate)
+        y, edits = align_review_grid(dst, rows, frames, [9, 10, 11], rate, lock_attack_samples)
+        self.assertEqual(len(edits), 3)
+        for first, second in zip(edits, edits[1:]):
+            self.assertLessEqual(first["end"], second["start"])
+        checked = measure_review_grid(src, y, q, frames, 120, rate)
+        self.assertEqual([checked[k]["offset"] for k in (9, 10, 11)], [0, 0, 0])
+        for t in (frames[8], frames[12]):
+            self.assertTrue(np.array_equal(y[t-3500:t+3500], dst[t-3500:t+3500]))
+
+    def test_singles_unknowns_and_protected_quarters(self):
+        src, dst, q, frames, _ = fixture(44100)
+        a = measure_review_grid(src, dst, q, frames, 120, 44100)
+        silent = measure_review_grid(src*0, dst*0, q, frames, 120, 44100)
+        pairs = review_eighth_pairs(a, silent)
+        self.assertTrue(all(row["a_minus_b"] is None for row in pairs))
+        for rows, slot in ((a, 4), (silent, 6), (a, 46)):
+            with self.assertRaises(ValueError):
+                align_review_grid(dst, rows, frames, [slot], 44100, lock_attack_samples)
+        with self.assertRaises(ValueError):
+            review_eighth_pairs(a, {s: t for s, t in silent.items() if s != 2})
+
+    def test_quiet_quarter_requires_two_way_evidence(self):
+        src, dst, q, frames, _ = fixture(44100)
+        for i in [3, 5]:
+            t, u = q[i]["source_front"], int(frames[4*i])
+            q[i].update(method="unobserved", source_front=None, offset=None)
+            src[t:t+24] = 0
+            dst[u:u+24] = 0
+            if i == 3:
+                wave = np.random.default_rng(12).choice([-.013, .013], size=(650, 2))
+                src[t-79:t-79+len(wave)] = wave
+                dst[u+76:u+76+len(wave)] = wave
+        rows = measure_review_grid(src, dst, q, frames, 120, 44100)
+        self.assertEqual(rows[12]["offset"], 76)
+        self.assertTrue(rows[12]["bidirectional"])
+        self.assertIsNone(rows[20]["offset"])
+        y, _ = align_review_grid(dst, rows, frames, [12], 44100, lock_attack_samples)
+        post = measure_review_grid(src, y, q, frames, 120, 44100)
+        self.assertEqual(post[12]["offset"], 0)
+        self.assertIsNone(post[20]["offset"])
+
     def test_both_ramps_stereo_and_leading_layer(self):
         for rate in (44100, 48000):
             for reverse in (True, False):
