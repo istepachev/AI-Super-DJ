@@ -5,6 +5,12 @@ description: Enhance local music files or build DJ sets with structural cues, be
 
 # AI Super DJ
 
+## Checking two-deck attacks after stretching
+
+For DJ.Studio review, run `superdj.source_deck_fronts.measure_deck_fronts` on each source and its rendered stereo deck. Use the actual source and output sample clocks in the same rate, with one search centre per beat and no final boundary. Supply freshly verified primary onsets as absolute sample positions. For a masked onset use the engine's `causal_raw_front` callback when available. Never supply expected grid positions as measured attacks.
+
+Compare both tables with `paired_fronts` across the entire overlap. Report signed A minus B, total beats, confirmed pairs and unknown beats separately. A tolerance pass does not imply sample coincidence. Apply `align_review_deck` only to a separate review candidate with the verified integer stereo transport. Keep the same tempo map and editable A/B controls. Reopen both embedded streams, compare protected neighbourhoods, remeasure the attacks and audit the sum independently. Reject lost evidence and report ambiguous beats. Keep all production audio checks in force.
+
 ## Execution and cache policy
 
 Retain each attempt's timing report before replacing it; `make`, `render` and `run` archive the previous report automatically. Direct SDK orchestration must select unique report paths or use the reporting helper. Do not count archived duplicates twice or label cache finishing as a cold-set benchmark. The overlap index ignores container-only timestamps only after exact rendered PCM/array identity is proven; all processing fields and artifact-integrity checks remain binding. A final head-only deck may use the bounded constant-phase correction with all mandatory observations retained; do not invent a missing tail, relax timing tolerances or change passing routes. See the performance and acoustic-SYNC references.
