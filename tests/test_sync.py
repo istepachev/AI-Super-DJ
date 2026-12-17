@@ -72,6 +72,31 @@ class RenderedSyncTests(unittest.TestCase):
             result.append((max(0, begin) + np.argmax(energy[max(0, begin):end])) / sr)
         return np.asarray(result)
 
+    def test_paired_layers_in_stock_shared_clock_render(self):
+        import json
+        with tempfile.TemporaryDirectory() as temporary:
+            d = Path(temporary)
+            records = self.fixtures(d, (120, 120))
+            rng = np.random.default_rng(16)
+            for record in records:
+                x, rate = sf.read(record["path"], dtype="float32")
+                for beat in record["beats"][:-1]:
+                    at = round((beat+.25)*rate)
+                    x[at:at+160] += rng.normal(0, .04, (160, 2))
+                sf.write(record["path"], x, rate, subtype="FLOAT")
+            plan = plan_tracks(records, mode="fixed")
+            plan["style"] = "zhilin"
+            result = render_plan(plan, records, {}, d/"set.wav", d/"work",
+                                 ffmpeg=FFMPEG, rubberband=RUBBERBAND, sample_rate=16000,
+                                 tempo_conflict_policy="sync", transition_bars=8)
+            report = result["transitions"][0]["paired_layer_alignment"]
+            self.assertGreater(report["paired_cells"], 0)
+            self.assertEqual(report["edits"], [])
+            json.dumps(report, allow_nan=False)
+            plan["edges"][0]["reviewed_layers"] = {"input": "stale"}
+            with self.assertRaisesRegex(RenderError, "Reviewed layers require"):
+                render_plan(plan, records, {}, d/"bad.wav", d/"other", tempo_conflict_policy="review")
+
     def test_requested_short_both_decks_follow_changing_clock_in_both_directions(self):
         for bpms in ((174, 128), (128, 174), (120, 122)):
             with self.subTest(bpms=bpms), tempfile.TemporaryDirectory() as temporary:

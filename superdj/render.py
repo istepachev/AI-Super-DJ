@@ -1041,6 +1041,11 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
                                 "human_reviewed": bool((by_id[outgoing].get("grid") or {}).get("human_reviewed") and
                                                        (by_id[incoming].get("grid") or {}).get("human_reviewed"))})
     for transition,edge in zip(transitions,edges):
+        if edge.get('reviewed_layers') is not None and (
+                plan.get('style') != 'zhilin' or allow_pitch_changing_residual
+                or transition.get('tempo_technique') != 'shared_phase_sync'
+                or not transition.get('shared_clock')):
+            raise RenderError('Reviewed layers require pitch-preserving Zhilin SYNC')
         transition['mid_energy_mode']=plan.get('mixing_preferences',{}).get('mid_energy_mode','auto')
         from .difficult_mix import settings as difficult_settings
         transition['difficult_transition']=difficult_settings(
@@ -1063,6 +1068,10 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
     from .audio import ffmpeg_executable
     import shutil
     render_controls['allow_supported_native_clock_recovery']=bool(plan.get('allow_supported_native_clock_recovery',True))
+    from . import paired_layers
+    align_layers = plan.get('style') == 'zhilin' and not allow_pitch_changing_residual
+    if align_layers:
+        render_controls['paired_layers'] = paired_layers.EPOCH
     render_controls['ffmpeg'] = ffmpeg_executable(ffmpeg)
     render_controls['rubberband'] = shutil.which(str(rubberband)) or str(rubberband)
     overlap_files = []
@@ -1347,6 +1356,9 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
                         final_attack["maximum_measured_drift_seconds"] <= .003),
                     "backend_controls_precompensated": len(audits) > 1}
                 if use_kicks:warp['post_render_kick_audit']=warp['post_render_transient_audit']
+            if align_layers and any(w and w.clock for w in (head[identity], tail[identity])):
+                warp['paired_layers'] = paired_layers.measure_windows(
+                    clip_input, clip_output, warp, {'head': head[identity], 'tail': tail[identity]}, sample_rate)
             clip_input.unlink()
         else:
             clip_input.replace(clip_output)
@@ -1478,6 +1490,21 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
                     if clip.get("aligned_vocal_path"):
                         with sf.SoundFile(clip["aligned_vocal_path"]) as voice:
                             incoming_vocal = voice.read(incoming, dtype="float32", always_2d=True)
+                    if (align_layers and mode == 'beatmapped_bass_swap'
+                            and transition.get('shared_clock')):
+                        layers = [(track.get('warp') or {}).get('paired_layers', {}).get(role, [])
+                                  for track, role in ((clips[position-1], 'tail'), (clip, 'head'))]
+                        decks = (previous_tail, block)
+                        timing = transition['shared_clock']['output_frames']
+                        review = edges[position-1].get('reviewed_layers')
+                        if review is None:
+                            aligned = paired_layers.align_pair(
+                                decks, (previous_vocal, incoming_vocal), layers, timing, sample_rate)
+                        else:
+                            aligned = paired_layers.replay_reviewed(decks, timing, sample_rate, review)
+                        previous_tail, block, transition['paired_layer_alignment'] = aligned
+                        raw_outgoing, raw_incoming = previous_tail, block
+                        ordinary_transition['paired_layer_alignment'] = transition['paired_layer_alignment']
                     previous_tail, block, voice_report = handoff(previous_tail, block, previous_vocal, incoming_vocal)
                     transition["vocal_processing"] = voice_report
                     mid_energy_args={'mid_energy_mode':transition.get('mid_energy_mode','auto'),
@@ -1654,6 +1681,8 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
             'transition': transition, 'style': plan.get('style', 'default'), 'bass_hz': bass_hz,
             'sample_rate': sample_rate, 'decoder': render_controls['ffmpeg'],
             'allow_pitch_changing_residual':allow_pitch_changing_residual,
+            'paired_layer_epoch': paired_layers.EPOCH if align_layers else None,
+            'reviewed_layers': edges[position-1].get('reviewed_layers'),
             'difficult_mix_epoch': difficult_mix_epoch,
             'zhilin_profile': reference_profile() if plan.get('style') == 'zhilin' else None,
             'stem_configuration': stem_configuration() if uses_drums else None,
