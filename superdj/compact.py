@@ -8,6 +8,7 @@ import numpy as np
 
 from .render import RenderError, _Window, _grid, _beat_window, _local_window_evidence, _local_validation_possible
 from .sync import shared_clock
+from .zhilin_late import from_structure
 from .rhythm import BassWindows, bass_profile
 
 
@@ -221,6 +222,10 @@ def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_second
         if intent and intent['kind']=='highlight':return 285.,270.,300.
         return target_play_seconds,play_low,play_high
 
+    # Resolve the music once per source. Never move a lock, or remove any
+    # candidates from the timing, native-front and bass safety checks.
+    late = {i: from_structure(by_id[i]) for i in order
+            if zhilin and not allow_long_play and not intents[i]}
     selection_cache = {}
     def choose_section(position):
         cache_key = (position, counts[position - 1] if position else 0,
@@ -230,6 +235,7 @@ def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_second
         identity = order[position]
         row = by_id[identity]
         desired,low,high=duration_settings(position)
+        phrase = late.get(identity)
         intent=intents[identity]
         duration = float(row.get('duration', row.get('duration_seconds')))
         previous = result['edges'][position - 1] if position else {}
@@ -359,6 +365,12 @@ def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_second
                 # Avoid selecting only an intro when an energetic central core
                 # scores equally. This is not a claim of a known Cue ordinal.
                 score += .15 * abs((core_start + core_end) / 2 - duration / 2) / max(duration, 1)
+                if phrase is not None:
+                    score += float(phrase.cost(core_start, core_end, duration))
+                if identity in late and chapter_budget:
+                    score += .15 * max(0., 120. - solo) + .020 * max(0., 180. - solo)
+                    if duration <= 210.:
+                        score += .15 * (start + duration - end)
                 choice = (score, start, end, solo, played, head, tail, budgeted)
                 choice_rank = rank(choice)
                 if prefer_native_fronts:
@@ -387,6 +399,12 @@ def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_second
             _,low,high=duration_settings(position)
             return 20*max(0., minimum_solo_seconds-selection[3])+max(0., low-selection[3], selection[3]-high)
         missing = max(0, minimum_play_seconds - selection[7]) * 20
+        identity = order[position]
+        if identity in late and chapter_budget:
+            missing += 10. * max(0., 120. - selection[3])
+            phrase = late[identity]
+            if phrase is not None and not phrase.covered(selection[5][1], selection[6][0]):
+                missing += 2.
         duration = float(by_id[order[position]].get('duration', by_id[order[position]].get('duration_seconds')))
         if chapter_budget and position < len(counts):
             edge = result['edges'][position]
@@ -479,6 +497,14 @@ def arrange_sync(plan, records, *, target_solo_seconds=None, maximum_solo_second
                 if chapter_budget and budgeted<play_low and float(by_id[identity].get('duration',by_id[identity].get('duration_seconds')))<play_low+(played-budgeted)
                 else 'no evidence-supported chapter in the target range under source, grid, locks and full-deck cap'
                 if chapter_budget and not play_low<=budgeted<=play_high else None)}
+        if identity in late:
+            phrase = late[identity]
+            sections[identity]['late_phrase'] = None if phrase is None else {
+                'peak_seconds': phrase.peak, 'retreat_seconds': phrase.retreat,
+                'peak_in_solo': bool(head[1] <= phrase.peak <= tail[0]),
+                'clean_start_seconds': head[1], 'transition_start_seconds': tail[0]}
+            if chapter_budget and solo < 120.:
+                warnings.append(f'{identity}: short source, grid or fixed transitions leave {solo:.2f}s solo')
         if played < minimum_play_seconds:
             warnings.append(f"{identity}: source and stable grid permit only {played:.2f}s playback before minimum-playback preparation")
         elif not play_low <= budgeted <= play_high:

@@ -123,6 +123,12 @@ Calibrate supplementary bass timing against the native input before rendering, w
 
 ## DJ Жилин transitions
 
+### Preserve the late musical payoff
+
+In ordinary DJ Zhilin chapter planning, keep the last developed refrain or drop audible before starting the outgoing transfer. Locate a sustained high point in the second half from energy and tonal activity. Prefer a later reprise of similar strength and the subsequent decline. Trim a long build-up and a percussion-only tail first. Preserve short edits as fully as the grid permits. Target at least 120 seconds of solo playback, preferably 180–240 seconds on average. Count both blends towards the five-minute deck limit. The CUE chapter only includes the incoming one.
+
+Inspect each section’s `late_phrase` and warnings. An absent estimate means insufficient contrast or a short source. Do not invent a climax for a flat trace. Protect reviewed passages, explicit locks, exclusions, approved order and user-specific edits separately. For a continuous multi-part programme keep one timeline and split the finished PCM once at each boundary, with matching file-local CUE positions. Retain all normal rhythm, vocal, duration and audio checks.
+
 Waveform recognition does not prove metrical assignment: retain displaced native fills/ghost notes in the source rhythm rather than snapping every familiar attack to a quarter beat. Inspect `native_rhythm_observations` and actual frame-slope audits. The renderer remeasures local rates against the intended musical curve after source refinement, backend compensation and before delivery; an old pre-refinement statistic cannot authorize a distorted map. Unsafe edits are rejected. See [references/acoustic-sync.md](references/acoustic-sync.md).
 
 When leading fronts are unresolved or native figures conflict, every ordinary style attempts a smooth complementary estimated-percussion transfer spanning at least eight shared beats, retaining the approved harmonic curves and overlap. The actual combined waveform must pass the unchanged timing checks; unresolved collisions require another compatible window. Validate the actual percussion gain span separately from accompaniment: broad bass/middle curves cannot certify a one-beat rhythm cut as smooth. Abrupt sequential percussion is an explicitly selected effect through the advanced blend API, not an automatic repair. Estimated separation remains approximate; audit audible weak outgoing attacks down to gain 0.05.
