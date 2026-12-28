@@ -2,12 +2,15 @@
 
 ## С чего продолжить
 
+В основной ветке доступен самостоятельный анализ. Для воспроизведения проверок внутри исходного движка используйте [отдельный снимок интеграции](pulse-native-hooks.md). Вызовы до и после изменения темпа сохранены с исходным кодом. Рабочие версии `render.py` и `sync.py` основной ветки остаются прежними.
+
 В сборке используем для проверки полный анализ `review_events.analyze_percussion` и независимые проверки дек. Для первого прослушивания подходит `pulse_candidates.listen_first`. Быстрый проход `pulse_map._observations` полезен для сравнения. Его ответ иногда покрывает пропуск полного анализа. При разногласии сохраняем обе метки и проверяем сигнал. Автоматического выбора по близости к сетке здесь нет.
 
 [Инструкция по анализу двух дек](native-pulse-check.md) описывает входные данные, варианты проверки и ограничения. [Повторение тестов и восстановление версий](pulse-reproduction.md) даёт команды и форматы. Короткая проверка архива из корня рабочей копии выполняется так.
 
 ```sh
-python -B -m pytest -q tests/test_pulse_benchmark.py tests/test_pulse_choice_archive.py tests/test_pulse_windows.py
+python -B -m pytest -q tests/test_pulse_benchmark.py tests/test_pulse_choice_archive.py tests/test_pulse_windows.py tests/test_pulse_native_archive.py
+python -B -m tools.verify_pulse_native
 python -B -m tools.verify_pulse_revisions
 python -B -m tools.benchmark_source_pulses --case tones-test-1-01
 python -B -m tools.benchmark_pulse_choice
