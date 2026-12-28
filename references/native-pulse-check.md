@@ -654,3 +654,7 @@ the signed residual in samples and the method. `bounds` and `frame` are
 absolute sample positions. Only events that also fit between the two
 neighbouring midpoints contribute to `verified`. A slot with several
 verified sounds is marked `competing`. No event is selected for playback.
+
+## Regression evidence
+
+See [the frozen comparisons and known failures](pulse-checkpoint-20261228.md) and [the replay commands](pulse-reproduction.md). The portable cases separate detection from candidate ranking and from repeatability on overlapping windows. A successful replay of a historical choice is not a certification of the original transition.

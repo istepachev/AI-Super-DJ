@@ -1,0 +1,289 @@
+diff --git a/superdj/pulse_audit.py b/superdj/pulse_audit.py
+--- a/superdj/pulse_audit.py
++++ b/superdj/pulse_audit.py
+@@ -242,0 +243 @@
++
+diff --git a/superdj/pulse_bar_clock.py b/superdj/pulse_bar_clock.py
+--- a/superdj/pulse_bar_clock.py
++++ b/superdj/pulse_bar_clock.py
+@@ -189,0 +190 @@
++
+diff --git a/superdj/pulse_bass.py b/superdj/pulse_bass.py
+--- a/superdj/pulse_bass.py
++++ b/superdj/pulse_bass.py
+@@ -237,0 +238 @@
++
+diff --git a/superdj/pulse_clock.py b/superdj/pulse_clock.py
+--- a/superdj/pulse_clock.py
++++ b/superdj/pulse_clock.py
+@@ -19 +19 @@
+-def subdivision_guides(quarter_frames, *, origin_frame=0, subdivision_frames=None):
++def subdivision_guides(quarter_frames, *, origin_frame=0):
+@@ -21,4 +20,0 @@
+-
+-    An optional recorded clock supplies every interior position, in the
+-    same coordinates as the quarters. Keep it sample-exact, require each
+-    entry to belong to its own subdivision and never count it as an attack.
+@@ -45,18 +41 @@
+-    regular = (whole + ((fraction > 2) | ((fraction == 2) & odd))).ravel()
+-    if subdivision_frames is None:
+-        return regular
+-    values = np.asarray(subdivision_frames, dtype=object)
+-    if (values.shape != regular.shape or any(
+-            not isinstance(t, Integral) or isinstance(t, bool) or not 0 <= t < int(frames[-1])
+-            for t in values)):
+-        raise ValueError("Expected one integer per source subdivision, excluding the terminal boundary")
+-    recorded = values.astype(np.int64)
+-    if not np.array_equal(recorded[::4], frames[:-1]) or np.any(np.diff(recorded) <= 0):
+-        raise ValueError("Recorded positions must increase and preserve all quarter frames")
+-    # Use integer midpoints between adjacent labels. A position on the
+-    # midpoint is ambiguous and must not be assigned to either side.
+-    steps = np.diff(np.r_[regular, frames[-1]])
+-    shifts = 2*(recorded-regular)
+-    if np.any(shifts >= steps) or np.any(-shifts[1:] >= steps[:-1]):
+-        raise ValueError("Recorded position crosses a subdivision boundary")
+-    return recorded
++    return (whole + ((fraction > 2) | ((fraction == 2) & odd))).ravel()
+@@ -132,0 +112 @@
++
+diff --git a/superdj/pulse_consensus.py b/superdj/pulse_consensus.py
+--- a/superdj/pulse_consensus.py
++++ b/superdj/pulse_consensus.py
+@@ -138,0 +139 @@
++
+diff --git a/superdj/pulse_delay.py b/superdj/pulse_delay.py
+--- a/superdj/pulse_delay.py
++++ b/superdj/pulse_delay.py
+@@ -90,16 +89,0 @@
+-def waveform_needs_delay(matches, rate, source_method=None):
+-    """Require a second clock when the fine-lag test cannot decide.
+-
+-    The waveform tolerance is 250 µs in either direction. A half-ms
+-    control can put two distinct answers exactly on opposite endpoints,
+-    also at rates where the control is rounded to a whole sample.
+-    Never decide that tie from the same matched signal. Variance and
+-    isolated-step proposals already require broadband support on replay.
+-    """
+-    if source_method in ("variance", "isolated_step"):
+-        return True
+-    step = round(.0005*rate)
+-    return any(2*abs(n) >= step for view in matches.values()
+-               for n in view["lag_samples"])
+-
+-
+diff --git a/superdj/pulse_edges.py b/superdj/pulse_edges.py
+--- a/superdj/pulse_edges.py
++++ b/superdj/pulse_edges.py
+@@ -238,0 +239 @@
++
+diff --git a/superdj/pulse_flanks.py b/superdj/pulse_flanks.py
+--- a/superdj/pulse_flanks.py
++++ b/superdj/pulse_flanks.py
+@@ -175,0 +176 @@
++
+diff --git a/superdj/pulse_foreground.py b/superdj/pulse_foreground.py
+--- a/superdj/pulse_foreground.py
++++ b/superdj/pulse_foreground.py
+@@ -346,0 +347 @@
++
+diff --git a/superdj/pulse_instruments.py b/superdj/pulse_instruments.py
+--- a/superdj/pulse_instruments.py
++++ b/superdj/pulse_instruments.py
+@@ -161,0 +162 @@
++
+diff --git a/superdj/pulse_joint.py b/superdj/pulse_joint.py
+--- a/superdj/pulse_joint.py
++++ b/superdj/pulse_joint.py
+@@ -11 +11 @@
+-from .pulse_delay import aligned, local_delay, waveform_needs_delay
++from .pulse_delay import aligned
+@@ -94,4 +93,0 @@
+-    if waveform_needs_delay(checks, rate):
+-        delay = local_delay(x, y, t, rate)
+-        if not delay or abs(delay["lag"])*1.e6 > 125.*rate:
+-            return
+@@ -169,2 +165 @@
+-        strict = waveform_needs_delay(views, rate, raw[i]["reason"])
+-        if not aligned(x, y, t, rate, extra, require=strict):
++        if not aligned(x, y, t, rate, extra):
+diff --git a/superdj/pulse_lead.py b/superdj/pulse_lead.py
+--- a/superdj/pulse_lead.py
++++ b/superdj/pulse_lead.py
+@@ -111,0 +112 @@
++
+diff --git a/superdj/pulse_map.py b/superdj/pulse_map.py
+--- a/superdj/pulse_map.py
++++ b/superdj/pulse_map.py
+@@ -338,0 +339 @@
++
+diff --git a/superdj/pulse_native_edge.py b/superdj/pulse_native_edge.py
+--- a/superdj/pulse_native_edge.py
++++ b/superdj/pulse_native_edge.py
+@@ -13 +13 @@
+-from .pulse_delay import aligned, waveform_needs_delay
++from .pulse_delay import aligned
+@@ -213,2 +212,0 @@
+-            if support["method"] == "waveform":
+-                strict |= waveform_needs_delay(support["matches"], rate, raw[i]["reason"])
+diff --git a/superdj/pulse_overlap.py b/superdj/pulse_overlap.py
+--- a/superdj/pulse_overlap.py
++++ b/superdj/pulse_overlap.py
+@@ -256,0 +257 @@
++
+diff --git a/superdj/pulse_pinpoint.py b/superdj/pulse_pinpoint.py
+--- a/superdj/pulse_pinpoint.py
++++ b/superdj/pulse_pinpoint.py
+@@ -3 +3 @@
+-Only revisit a confirmed hit with a leading observation. Search the
++Only revisit the leading half millisecond of a confirmed hit. Search the
+@@ -10 +9,0 @@
+-from .pulse_attack_start import prior_edge, confirm_front
+@@ -91,3 +89,0 @@
+-    leading = {i: early for i, row in enumerate(rows)
+-               if (early := prior_edge(row, rate)) is not None}
+-    wanted.update(leading)
+@@ -104,15 +100,6 @@
+-        if i in leading:
+-            measured = confirm_front(source, drums, leading[i], edge, rate, drum_start, _comparison)
+-            if measured is None:
+-                continue
+-            t, trials, proof = measured
+-            if (row["frame"]-t)*1_000_000 <= 250*rate:
+-                continue
+-        else:
+-            position = _position(source, row["frame"], edge, rate)
+-            if position is None:
+-                continue
+-            t, trials = position
+-            if abs(row["frame"]-t)*1_000_000 > 500*rate:
+-                continue
+-            proof = _comparison(source, drums, edge["slope_peak"], rate, drum_start)
++        position = _position(source, row["frame"], edge, rate)
++        if position is None:
++            continue
++        t, trials = position
++        if abs(row["frame"]-t)*1_000_000 > 500*rate:
++            continue
+@@ -121,0 +109 @@
++        proof = _comparison(source, drums, edge["slope_peak"], rate, drum_start)
+@@ -136,4 +123,0 @@
+-        if i in leading:
+-            far, near = round(.017*rate), round(.0005*rate)
+-            event.update(spectral_frame=int(prior["frame"]), initial_frame=leading[i],
+-                         rejected_drum_shifts=[-far, -near, near, far])
+diff --git a/superdj/pulse_ramp.py b/superdj/pulse_ramp.py
+--- a/superdj/pulse_ramp.py
++++ b/superdj/pulse_ramp.py
+@@ -247,0 +248 @@
++
+diff --git a/superdj/pulse_repeats.py b/superdj/pulse_repeats.py
+--- a/superdj/pulse_repeats.py
++++ b/superdj/pulse_repeats.py
+@@ -130,0 +131 @@
++
+diff --git a/superdj/pulse_spatial.py b/superdj/pulse_spatial.py
+--- a/superdj/pulse_spatial.py
++++ b/superdj/pulse_spatial.py
+@@ -81 +81 @@
+-def _contrasts(x, points, rate, filt):
++def _rank(x, at, left, right, rate, filt):
+@@ -84,0 +85,3 @@
++    step = max(1, round(.00025*rate))
++    points = at+np.arange(-(left//step), right//step+1)*step
++    out = []
+@@ -97,8 +99,0 @@
+-        yield band, scores
+-
+-
+-def _rank(x, at, left, right, rate, filt, *, every_sample=False):
+-    step = 1 if every_sample else max(1, round(.00025*rate))
+-    points = at+np.arange(-(left//step), right//step+1)*step
+-    out = []
+-    for band, scores in _contrasts(x, points, rate, filt):
+@@ -111 +106,2 @@
+-def _sharpness(x, pts, rate):
++def _spur(x, lo, hi, rate):
++    """Retry isolated sharp attacks with poor envelope contrast."""
+@@ -112,0 +109 @@
++    pts = np.arange(lo, hi+1)
+@@ -113,0 +111 @@
++    best = None
+@@ -121,8 +118,0 @@
+-        yield score
+-
+-
+-def _spur(x, lo, hi, rate):
+-    """Retry isolated sharp attacks with poor envelope contrast."""
+-    pts = np.arange(lo, hi+1)
+-    best = None
+-    for score in _sharpness(x, pts, rate):
+@@ -300,2 +290,2 @@
+-def _single(x, centre, left, right, rate, filt, full, *, every_sample=False):
+-    ranked = _rank(x, centre, left, right, rate, filt, every_sample=every_sample)
++def _single(x, centre, left, right, rate, filt, full):
++    ranked = _rank(x, centre, left, right, rate, filt)
+@@ -332 +322 @@
+-def source_fronts(source, guides, rate, *, mask=None, full=True, every_sample=False):
++def source_fronts(source, guides, rate, *, mask=None, full=True):
+@@ -338 +327,0 @@
+-    Use every_sample to avoid quantizing the search for seeds.
+@@ -340,2 +328,0 @@
+-    if type(every_sample) is not bool:
+-        raise ValueError("Invalid sample search flag")
+@@ -365,2 +352 @@
+-            obs = _single(source[start:end], int(guide)-start, left, right, rate, filt, full,
+-                          every_sample=every_sample)
++            obs = _single(source[start:end], int(guide)-start, left, right, rate, filt, full)
+diff --git a/superdj/pulse_stability.py b/superdj/pulse_stability.py
+--- a/superdj/pulse_stability.py
++++ b/superdj/pulse_stability.py
+@@ -93,0 +94 @@
++
+diff --git a/superdj/review_percussion.py b/superdj/review_percussion.py
+--- a/superdj/review_percussion.py
++++ b/superdj/review_percussion.py
+@@ -345,0 +346 @@
++
+diff --git a/superdj/review_stretch.py b/superdj/review_stretch.py
+--- a/superdj/review_stretch.py
++++ b/superdj/review_stretch.py
+@@ -248 +248 @@
+-def landmark_conflicts(landmarks, rate, *, allow_sustain=False, rigid_intervals=()):
++def landmark_conflicts(landmarks, rate, *, allow_sustain=False):
+@@ -253,2 +252,0 @@
+-    Rigid intervals are explicit zero-based edges between inner landmarks.
+-    Only exact positive translations need no intervening grain or crossfade.
+@@ -264,11 +261,0 @@
+-    try:
+-        protected = list(rigid_intervals)
+-    except TypeError as exc:
+-        raise ValueError("Expected rigid interval indices") from exc
+-    for i in protected:
+-        if (not isinstance(i, (int, np.integer)) or isinstance(i, (bool, np.bool_))
+-                or not 0 < i < len(gaps)-1):
+-            raise ValueError("A rigid interval must join two inner landmarks")
+-        if gaps[i, 0] <= 0 or gaps[i, 0] != gaps[i, 1]:
+-            raise ValueError("Both ends must use the same integer translation")
+-        close[i] = False
+@@ -332 +319 @@
+-def _prepare_landmarks(audio, landmarks, rate, allow_sustain, rigid_intervals):
++def _prepare_landmarks(audio, landmarks, rate, allow_sustain):
+@@ -341 +328 @@
+-    if landmark_conflicts(points, rate, allow_sustain=allow_sustain, rigid_intervals=rigid_intervals):
++    if landmark_conflicts(points, rate, allow_sustain=allow_sustain):
+@@ -356 +343 @@
+-def preflight_sustains(audio, landmarks, rate, *, allow_sustain=False, rigid_intervals=()):
++def preflight_sustains(audio, landmarks, rate, *, allow_sustain=False):
+@@ -362 +349 @@
+-    _, plans = _prepare_landmarks(audio, landmarks, rate, allow_sustain, rigid_intervals)
++    _, plans = _prepare_landmarks(audio, landmarks, rate, allow_sustain)
+@@ -369 +356 @@
+-def render_landmarks(audio, landmarks, rate, *, allow_sustain=False, rigid_intervals=()):
++def render_landmarks(audio, landmarks, rate, *, allow_sustain=False):
+@@ -375,4 +362,2 @@
+-    An explicitly grouped pair retains its exact spacing and the complete
+-    intervening stereo audio. The guards on both outer sides still apply.
+-    """
+-    points, plans = _prepare_landmarks(audio, landmarks, rate, allow_sustain, rigid_intervals)
++    """
++    points, plans = _prepare_landmarks(audio, landmarks, rate, allow_sustain)
