@@ -49,7 +49,7 @@ def _pairs(windows, rate, refs, start=-.004, end=.012):
     return hits
 
 
-def _consensus(hits, rate):
+def _consensus(hits, rate, *, beats_per_bar=4):
     # One representative per bar. Extra strokes can support the measured
     # lag, but a breakdown in one bar must not outvote several other bars.
     if len(hits) < 2:
@@ -59,7 +59,7 @@ def _consensus(hits, rate):
         near = [k for k in hits if abs(k['lag']-h['lag']) <= .00035*rate]
         best = {}
         for k in sorted(near, key=lambda hit: hit['score']):
-            best[k['peer']//16] = k
+            best[k['peer']//(4 * beats_per_bar)] = k
         reps = sorted(best.values(), key=lambda hit: hit['peer'])
         strength = sum(k['score'] for k in reps)
         clusters.append((len(reps), len(near), strength, reps))
@@ -76,14 +76,14 @@ def _consensus(hits, rate):
     return dict(shift=shift, reference=peak['peer'], matches=count, reps=best, strength=strength)
 
 
-def _agreement(hits, rate):
+def _agreement(hits, rate, *, beats_per_bar=4):
     """Split by bar before choosing the two lags. Never pool the lag values."""
     if len(hits) < 6:
         return None
-    bars = sorted({h['peer']//16 for h in hits})
+    bars = sorted({h['peer']//(4 * beats_per_bar) for h in hits})
     held = set(bars[1::2])
-    train = _consensus([h for h in hits if h['peer']//16 not in held], rate)
-    test = _consensus([h for h in hits if h['peer']//16 in held], rate)
+    train = _consensus([h for h in hits if h['peer']//(4 * beats_per_bar) not in held], rate, beats_per_bar=beats_per_bar)
+    test = _consensus([h for h in hits if h['peer']//(4 * beats_per_bar) in held], rate, beats_per_bar=beats_per_bar)
     if not train or not test or abs(train['shift']-test['shift']) > .00024*rate:
         return None
     n = len(train['reps']) + len(test['reps'])
@@ -112,7 +112,7 @@ def _support(source, drums, band, rate):
     return high
 
 
-def _choice(source, drums, start, rows, t, suggested, rate):
+def _choice(source, drums, start, rows, t, suggested, rate, *, beats_per_bar=4):
     row = rows[t]
     pad = round(.051*rate)
     # Exclude the whole target bar, not just this note. Refine only
@@ -124,9 +124,9 @@ def _choice(source, drums, start, rows, t, suggested, rate):
     if not ready(row):
         return None
     refs = [s for s in range(t%4, len(rows), 4)
-            if s//16 != t//16 and ready(rows[s])]
+            if s//(4 * beats_per_bar) != t//(4 * beats_per_bar) and ready(rows[s])]
     refs = sorted(refs, key=lambda s:(abs(s-t),s))[:64]
-    if len(refs)<6 or len({s//16 for s in refs})<4:
+    if len(refs)<6 or len({s//(4 * beats_per_bar) for s in refs})<4:
         return None
     positions = np.array([rows[s]['frame'] for s in [t,*refs]], dtype=np.int64)
     ranges = positions[:,None] + np.arange(-pad,pad)
@@ -134,7 +134,7 @@ def _choice(source, drums, start, rows, t, suggested, rate):
     groups = []
     for low,high in ((550,1900),(1900,4500),(4500,min(13500,.45*rate))):
         filtered = sosfiltfilt(_sos(rate,low,high), waves, axis=2)
-        found = _agreement(_pairs(filtered,rate,refs),rate)
+        found = _agreement(_pairs(filtered,rate,refs),rate, beats_per_bar=beats_per_bar)
         if found is not None:
             groups.append(dict(band=[low,high],**found))
     if not groups:
@@ -158,7 +158,7 @@ def _choice(source, drums, start, rows, t, suggested, rate):
                 matches=checks, vote=pick)
 
 
-def refine_repeated_attacks(source, drums, events, rendering, rate, *, drum_start=0):
+def refine_repeated_attacks(source, drums, events, rendering, rate, *, drum_start=0, beats_per_bar=4):
     """Use a remeasured two-channel deck to propose candidates for verification.
 
     All four arrays/timelines are held immutable. A disagreement alone can
@@ -166,6 +166,8 @@ def refine_repeated_attacks(source, drums, events, rendering, rate, *, drum_star
     Rendering is the output of analyze_percussion on the first deck render,
     measured at the corresponding sixteenths, with no source event hints.
     """
+    if beats_per_bar not in (3, 4) or not isinstance(beats_per_bar, (int, np.integer)):
+        raise ValueError("Expected 3 or 4 quarters per bar")
     if (not isinstance(rate,(int,np.integer)) or not 16000 <= rate <= 192000
             or not isinstance(drum_start,(int,np.integer)) or drum_start < 0
             or drum_start+len(drums)>len(source)
@@ -193,7 +195,7 @@ def refine_repeated_attacks(source, drums, events, rendering, rate, *, drum_star
                 or r.get('reason') in ('sweep','fading_repeat','short_repeat')
                 or not .0006*rate <= abs(other['offset']) <= .008*rate):
             continue
-        proof = _choice(source,drums,drum_start,events,t,int(other['offset']),rate)
+        proof = _choice(source,drums,drum_start,events,t,int(other['offset']),rate, beats_per_bar=beats_per_bar)
         if proof:
             new = result[t]
             new['frame'] = int(r['frame']+proof['shift'])
@@ -226,12 +228,14 @@ def _check_lag(stereo, target, peer, rate, band):
     return dict(lag=found[1][0], windows=found)
 
 
-def verify_repeated_attacks(before, after, rows, rate):
+def verify_repeated_attacks(before, after, rows, rate, *, beats_per_bar=4):
     """Verify only against held-out bars whose reference times did not move.
 
     Require at least two matching bars for each correction, and a reduction in
     median absolute error in the decoded deck. A failure blocks the export.
     """
+    if beats_per_bar not in (3, 4) or not isinstance(beats_per_bar, (int, np.integer)):
+        raise ValueError("Expected 3 or 4 quarters per bar")
     if (not isinstance(rate, (int, np.integer)) or not 16000 <= rate <= 192000
             or before.shape != after.shape or before.ndim != 2 or before.shape[1] != 2
             or any(w.dtype.kind != 'f' or not np.isfinite(w).all() for w in (before, after))):
@@ -241,15 +245,15 @@ def verify_repeated_attacks(before, after, rows, rate):
     summary = []
     for t, proof in changes.items():
         vote = proof['vote']
-        reserved = {t//16, *(h['peer']//16 for h in vote['training'])}
+        reserved = {t//(4 * beats_per_bar), *(h['peer']//(4 * beats_per_bar) for h in vote['training'])}
         used = set()
         verified = []
         for h in vote['validation']:
             peer = h['peer']
-            if (not 0 <= peer < len(rows) or t%4 != peer%4 or peer//16 in reserved
-                    or peer//16 in used):
+            if (not 0 <= peer < len(rows) or t%4 != peer%4 or peer//(4 * beats_per_bar) in reserved
+                    or peer//(4 * beats_per_bar) in used):
                 raise ValueError("Invalid held-out repeat")
-            used.add(peer//16)
+            used.add(peer//(4 * beats_per_bar))
             if peer in changes:
                 continue
             a, b = [_check_lag(x, rows[t]['grid'], rows[peer]['grid'], rate,

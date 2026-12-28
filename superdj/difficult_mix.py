@@ -159,8 +159,16 @@ def audit_impulse(outgoing, incoming, mixed, sample_rate):
     middle = (np.arange(len(pm))+.5)/len(pm)
     loss = active & (middle > .1) & (middle < .95) & (pm < available*10**(-9/10))
     seconds = _longest(loss)
-    return {"passed": seconds < 1.5, "sustained_available_energy_loss_seconds": seconds,
-            "scope": "actual PCM versus available aligned decks; native quiet breaks are not filled or certified"}
+    report = {"passed": seconds < 1.5, "sustained_available_energy_loss_seconds": seconds,
+              "scope": "actual PCM versus available aligned decks; native quiet breaks are not filled or certified"}
+    if not report["passed"]:
+        # Report the exact blocks that failed. Do not extrapolate into
+        # an incomplete block, the excluded margins or a native break.
+        bounds = np.flatnonzero(np.diff(np.r_[False, loss, False])).reshape(-1, 2)
+        report.update(sample_rate=int(sample_rate), block_frames=step,
+                      loss_spans_frames=[[int(i*step), int(j*step)] for i,j in bounds if j-i >= 3],
+                      frame_origin="overlap start, end exclusive")
+    return report
 
 
 def recover(outgoing, incoming, sample_rate, clips, transition, directory, *,
@@ -180,6 +188,7 @@ def recover(outgoing, incoming, sample_rate, clips, transition, directory, *,
     # Reuse one final-deck estimate pair for all recipes, not per attempt.
     recipes = []
     failures = []
+    early_losses = []
     for priority in priorities:
         try:
             recipes.append(foreground_recipe(outgoing, incoming, vocal_out, vocal_in, sample_rate, priority))
@@ -214,6 +223,18 @@ def recover(outgoing, incoming, sample_rate, clips, transition, directory, *,
                                    **controls, **args)
             selected["frequency_processing"] = frequency
             selected["percussion_ownership_policy"] = "smooth" if args else "shared"
+            from .transition_quality import preflight_decks
+            preflight_decks(clips, selected, signals=(a, b), sample_rate=sample_rate,
+                            style=style, beat_phase=beat_phase)
+            if not allow_pitch_changing_residual:
+                # The candidate samples cannot change again. A sustained
+                # loss already disqualifies this one recipe. Do not run
+                # separation on the bad blend or discard the other recipe.
+                trial = audit_impulse(outgoing, incoming, pcm, sample_rate)
+                if not trial["passed"]:
+                    early_losses.append(dict(recipe=recipe["foreground_priority"], impulse=trial))
+                    raise TransitionFailure(transition["from"], transition["to"],
+                                            "Recovery lost available source energy", {"impulse": trial})
             gains, _ = recorded_envelopes(len(pcm), beats, selected, style=style, beat_phase=beat_phase)
             if args: gains = percussion_gains(gains, beat_phase, beats, "smooth")
             components = verification_components(a, b, sample_rate, gains, bass_hz=bass_hz, **(drums if args else {}))
@@ -239,6 +260,8 @@ def recover(outgoing, incoming, sample_rate, clips, transition, directory, *,
                     "source_clock_overlap_and_pitch_unchanged": True, "quality_gates_relaxed": False,
                     "residual_mid_high_attenuation_db": [12., 15.], "bass_and_estimated_drums_retained": True,
                     "vocal_absence_certified": False})
+            if early_losses:
+                selected["difficult_transition_recovery"]["early_losses"] = early_losses
             return pcm, selected
         except (ValueError, TransitionFailure) as error:
             failures.append(str(error))
@@ -246,4 +269,6 @@ def recover(outgoing, incoming, sample_rate, clips, transition, directory, *,
     if isinstance(initial_error, TransitionFailure):
         initial_error.evidence["difficult_transition_recovery"] = {"executed": True, "passed": False,
             "rejected": failures, "maximum_recipes": len(priorities), "epoch": EPOCH}
+        if early_losses:
+            initial_error.evidence["difficult_transition_recovery"]["early_losses"] = early_losses
     raise initial_error

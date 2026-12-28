@@ -35,7 +35,10 @@ def test_real_render_rejects_a_window_instead_of_copying_native_fragments(tmp_pa
     monkeypatch.setattr(kick_grid,'refine_source_controls',unsupported)
     monkeypatch.setattr(kick_grid,'preserve_rendered_attacks',no_copy)
     output=tmp_path/'mix.wav'
-    with pytest.raises(TransitionFailure,match='another compatible window'):
+    with pytest.raises(TransitionFailure,match='another compatible window') as failure:
         render_plan(plan_tracks(records,mode='fixed'),records,{},output,tmp_path/'work',
             ffmpeg=ffmpeg,rubberband=rubberband,sample_rate=sr,tempo_conflict_policy='sync',transition_bars=8)
+    assert failure.value.evidence['stretch_not_started'] is True
+    assert failure.value.evidence['timing_gate_relaxed'] is False
+    assert failure.value.evidence['source_timing_evidence']['reason'] == 'source_attack_controls_unapplied'
     assert not output.exists()

@@ -1,0 +1,80 @@
+diff --git a/superdj/pulse_audit.py b/superdj/pulse_audit.py
+--- a/superdj/pulse_audit.py
++++ b/superdj/pulse_audit.py
+@@ -242,0 +243 @@
++
+diff --git a/superdj/pulse_bar_clock.py b/superdj/pulse_bar_clock.py
+--- a/superdj/pulse_bar_clock.py
++++ b/superdj/pulse_bar_clock.py
+@@ -189,0 +190 @@
++
+diff --git a/superdj/pulse_bass.py b/superdj/pulse_bass.py
+--- a/superdj/pulse_bass.py
++++ b/superdj/pulse_bass.py
+@@ -237,0 +238 @@
++
+diff --git a/superdj/pulse_clock.py b/superdj/pulse_clock.py
+--- a/superdj/pulse_clock.py
++++ b/superdj/pulse_clock.py
+@@ -132,0 +133 @@
++
+diff --git a/superdj/pulse_consensus.py b/superdj/pulse_consensus.py
+--- a/superdj/pulse_consensus.py
++++ b/superdj/pulse_consensus.py
+@@ -138,0 +139 @@
++
+diff --git a/superdj/pulse_edges.py b/superdj/pulse_edges.py
+--- a/superdj/pulse_edges.py
++++ b/superdj/pulse_edges.py
+@@ -238,0 +239 @@
++
+diff --git a/superdj/pulse_flanks.py b/superdj/pulse_flanks.py
+--- a/superdj/pulse_flanks.py
++++ b/superdj/pulse_flanks.py
+@@ -175,0 +176 @@
++
+diff --git a/superdj/pulse_foreground.py b/superdj/pulse_foreground.py
+--- a/superdj/pulse_foreground.py
++++ b/superdj/pulse_foreground.py
+@@ -346,0 +347 @@
++
+diff --git a/superdj/pulse_instruments.py b/superdj/pulse_instruments.py
+--- a/superdj/pulse_instruments.py
++++ b/superdj/pulse_instruments.py
+@@ -161,0 +162 @@
++
+diff --git a/superdj/pulse_lead.py b/superdj/pulse_lead.py
+--- a/superdj/pulse_lead.py
++++ b/superdj/pulse_lead.py
+@@ -111,0 +112 @@
++
+diff --git a/superdj/pulse_map.py b/superdj/pulse_map.py
+--- a/superdj/pulse_map.py
++++ b/superdj/pulse_map.py
+@@ -338,0 +339 @@
++
+diff --git a/superdj/pulse_overlap.py b/superdj/pulse_overlap.py
+--- a/superdj/pulse_overlap.py
++++ b/superdj/pulse_overlap.py
+@@ -256,0 +257 @@
++
+diff --git a/superdj/pulse_ramp.py b/superdj/pulse_ramp.py
+--- a/superdj/pulse_ramp.py
++++ b/superdj/pulse_ramp.py
+@@ -247,0 +248 @@
++
+diff --git a/superdj/pulse_repeats.py b/superdj/pulse_repeats.py
+--- a/superdj/pulse_repeats.py
++++ b/superdj/pulse_repeats.py
+@@ -130,0 +131 @@
++
+diff --git a/superdj/pulse_stability.py b/superdj/pulse_stability.py
+--- a/superdj/pulse_stability.py
++++ b/superdj/pulse_stability.py
+@@ -93,0 +94 @@
++
+diff --git a/superdj/review_percussion.py b/superdj/review_percussion.py
+--- a/superdj/review_percussion.py
++++ b/superdj/review_percussion.py
+@@ -345,0 +346 @@
++

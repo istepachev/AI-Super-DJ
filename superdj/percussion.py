@@ -344,6 +344,7 @@ def verify_blended_fronts(audio,sample_rate,outgoing_warp,incoming_warp,gains,di
     """Check identified source fronts in the actual blend; bound local repair."""
     from .kick_grid import template_attack_rows
     from .source_observability import required_bass_views
+    from .pulse_blend import coverage_refusal, fixed_delay_refusal
     if components is not None:
         if set(components)!={'head','tail'} or any(p.shape!=audio.shape or not np.isfinite(p).all() for p in components.values()):raise ValueError('Invalid final-deck verification components')
         if np.max(abs(components['head']+components['tail']-audio))>2e-6:raise ValueError('Verification components do not reconstruct actual mixed PCM')
@@ -410,6 +411,7 @@ def verify_blended_fronts(audio,sample_rate,outgoing_warp,incoming_warp,gains,di
     original=audio.copy();corrected=audio.copy();refinements=[];checks=[]
     for attempt in range(2):
         checks=[];residuals=[]
+        mixed_drums = None
         for role,centres,templates,band,required in references:
             observable=source_coverage.get(role,set(centres));minimum_count=min(8,len(observable))
             unknown_candidates=[]
@@ -474,16 +476,31 @@ def verify_blended_fronts(audio,sample_rate,outgoing_warp,incoming_warp,gains,di
             qualify_native(rows,'raw/known-component')
             count=sum(r['eligible'] for r in rows);covered=sum(r['eligible'] and t in observable for t,r in zip(centres,rows))
             maximum=max((abs(r['time']-.2-t) for t,r in zip(centres,rows) if r['eligible']),default=None);fresh=None
-            if covered<minimum_count or (maximum is None and minimum_count) or (maximum is not None and maximum>.003):
-                estimates,_=final_drum_estimates(corrected,corrected,sample_rate,Path(directory)/f'view-{attempt}',ffmpeg=ffmpeg);fresh=template_attack_rows(np.pad(estimates['drums_out'],((pad,pad),(0,0))),sample_rate,[t+.2 for t in centres],templates,attack_band_hz=band,minimum_correlation=minimum)
+            need_fresh = (covered < minimum_count or (maximum is None and minimum_count)
+                          or (maximum is not None and maximum > .003))
+            fixed = need_fresh and fixed_delay_refusal(
+                rows, centres, observable, required,
+                allow_residual=allow_pitch_changing_residual, attempt=attempt)
+            if need_fresh and not fixed:
+                # The corrected mixture is constant throughout this attempt.
+                # Remeasure each template, resetting the view after any repair.
+                if mixed_drums is None:
+                    estimates,_ = final_drum_estimates(
+                        corrected, corrected, sample_rate, Path(directory)/f'view-{attempt}', ffmpeg=ffmpeg)
+                    mixed_drums = estimates['drums_out']
+                    del estimates
+                fresh=template_attack_rows(np.pad(mixed_drums,((pad,pad),(0,0))),sample_rate,[t+.2 for t in centres],templates,attack_band_hz=band,minimum_correlation=minimum)
                 for i,(old,new) in enumerate(zip(rows,fresh)):
                     if old['eligible'] and old.get('template_correlation',0)>=.90 and abs(old['time']-.2-centres[i])>.003:continue
                     if new['eligible'] and (not old['eligible'] or (abs(old['time']-.2-centres[i])>.003 and new['template_correlation']>old.get('template_correlation',0)+.08)):rows[i]=new
                 qualify_native(rows,'fresh estimated percussion')
             measured=[{'seconds':t,'delay_seconds':round(r['time']-.2-t,9),'correlation':r['template_correlation']} for t,r in zip(centres,rows) if r['eligible']]
-            if required-{r['seconds'] for r in measured}:raise ValueError('Known native initial fronts remain unverified in the actual blend; review the source window' if role.endswith(':initial_front') else 'Recovered bass attacks remain unverified in the actual blend; review the source window')
+            missing = coverage_refusal(
+                role, band, centres, observable, required, measured, minimum_count,
+                sample_rate, attempt=attempt, used_fresh=fresh is not None)
+            if missing is not None:
+                raise missing
             verified_native={r['seconds'] for r in measured}&observable
-            if len(verified_native)<minimum_count:raise ValueError('Combined percussion fronts remain unverified; review the source window')
             for row in measured:
                 if abs(row['delay_seconds'])>.003:
                     if not allow_pitch_changing_residual or attempt or row['correlation']<.9 or abs(row['delay_seconds'])>.006:
@@ -492,6 +509,7 @@ def verify_blended_fronts(audio,sample_rate,outgoing_warp,incoming_warp,gains,di
                             'role':role,'observed_output_seconds':float(row['seconds']),
                             'observed_delay_seconds':float(row['delay_seconds']),
                             'template_correlation':float(row['correlation']),
+                            'fixed_before_fresh_estimate':bool(fixed),
                             'attack_band_hz':list(band),'tolerance_seconds':.003,
                             'source_failure_ownership_assigned':False,
                             'scope':'recognized timing view in the actual mix; no independent failed source is inferred'}

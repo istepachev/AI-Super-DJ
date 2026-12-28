@@ -352,6 +352,12 @@ def refine_source_controls(path,warp,sample_rate,evidence=None):
                 if len(localized)==1:roles=localized
             raise SourceWindowFailure(str(error),role=roles[0] if len(roles)==1 else None,evidence=rejected) from error
         raise
+    from .pulse_preflight import source_warnings
+    hints = source_warnings(warp)
+    if hints:
+        warp['native_attack_forecast'] = hints
+    else:
+        warp.pop('native_attack_forecast', None)
     return reports
 
 def template_attack_rows(audio,sample_rate,centres,templates,minimum_correlation=.65,attack_band_hz=(100,1400)):
@@ -612,58 +618,87 @@ def rendered_attack_audit(path,warp,sample_rate):
             **({'separate_body_landmarks':body_landmarks} if body_landmarks else {}),
             'measurement':'recognized source primary attack template against the common output clock; source offsets are corrected, not retained'}
 
+def measured_attack_side(clip, role, tolerance_seconds=.003):
+    """Read frozen measurements for one deck, including mandatory native views.
+
+    Used by the final paired test and by the earlier sequential check. Keep all
+    views per beat for cross-deck comparison. Body witnesses have their own
+    physical reference and cannot count toward primary clock coincidence.
+    """
+    from .integrity import _timing_limit_exceeded
+    from .source_observability import required_bass_views
+
+    warp = clip.get('warp') or {}
+    audit = warp.get('post_render_transient_audit', {}).get('final', {})
+    source = warp.get('source_kick_alignment', {}).get(role, {})
+    contract = source.get('native_mixture_reference') or {}
+    measured = [p for p in audit.get('measured', []) if p['role'] == role]
+    seen = {(p['beat'], p.get('view')) for p in measured if not p.get('witness_only')}
+
+    def require(view, beats, message):
+        if any((beat, view) not in seen for beat in beats):
+            raise ValueError(f"{clip['id']}: {message}")
+
+    require('primary', contract.get('canonical_primary_required_beats', []),
+            'known native causal primary fronts remain unverified in rendered PCM')
+    require('initial_front', contract.get('initial_front_required_beats', []),
+            'known native initial fronts remain unverified in rendered PCM')
+    required = required_bass_views(source)
+    require('bass_body', required['mixture'],
+            'recovered source bass attacks remain unverified in rendered PCM; review the source window')
+    require('estimated_bass', required['estimate'],
+            'independently visible recovered bass signatures remain unverified')
+    witnesses = source.get('native_estimate_witnesses') or {}
+    body_witnesses = []
+    if witnesses:
+        independent = [p for p in measured if p.get('witness_only')]
+        required_views = ({(b, 'native_estimate_mixture') for b in witnesses.get('required_mixture_beats', [])}
+                          | {(b, 'native_estimate_estimated') for b in witnesses.get('required_estimated_beats', [])})
+        observed = {(p['beat'], p['view']) for p in independent}
+        if required_views - observed:
+            raise ValueError(f"{clip['id']}: independently recovered native body witnesses remain unverified")
+        if any(_timing_limit_exceeded(abs(p['delay_seconds']), tolerance_seconds,
+                                      reference_seconds=max(1., abs(p['expected_seconds']), abs(p['observed_seconds'])))
+               for p in independent):
+            raise ValueError(f"{clip['id']}: independently recovered native body witnesses miss their mapped physical reference")
+        body_witnesses.append(dict(source_id=clip['id'], role=role, required_views=sorted(required_views),
+                                   recognized_views=len(observed), excluded_from_primary_shared_clock_coincidence=True,
+                                   maximum_mapped_body_error_seconds=max(
+                                       (abs(p['delay_seconds']) for p in independent), default=None)))
+
+    # The earlier latency audit can retain native offsets. Use the actual
+    # shared clock here, even when the peak matched its source perfectly.
+    points = {}
+    timestamp_scale = 1.
+    for p in measured:
+        if p.get('witness_only'):
+            continue
+        observed, grid = p['observed_seconds'], p['grid_output_seconds']
+        if not math.isfinite(observed) or not math.isfinite(grid):
+            raise ValueError('Non-finite measured attack timestamp')
+        timestamp_scale = max(timestamp_scale, abs(observed), abs(grid))
+        points.setdefault(p['beat'], []).append(observed - grid)
+    side = {beat: max(values, key=abs) for beat, values in points.items()}
+    return side, points, timestamp_scale, body_witnesses
+
+
 def validate_overlap_attacks(clips,transitions,tolerance_seconds=.003):
     """Fail on any measured flam, not a mean, and never certify zero coverage."""
     from .integrity import _timing_limit_exceeded
+    from .pulse_preflight import paired_floor
     reports=[]
     for index,edge in enumerate(transitions):
         if edge.get('tempo_technique')!='shared_phase_sync':continue
         sides=[];observations=[];timestamp_scales=[];body_witnesses=[]
         for clip,role in ((clips[index],'tail'),(clips[index+1],'head')):
-            audit=(clip.get('warp') or {}).get('post_render_transient_audit',{}).get('final',{})
-            from .source_observability import required_bass_views
-            source=(clip.get('warp') or {}).get('source_kick_alignment',{}).get(role,{})
-            canonical_required=set(source.get('native_mixture_reference',{}).get('canonical_primary_required_beats',[]))
-            canonical_observed={p['beat'] for p in audit.get('measured',[]) if p['role']==role and p.get('view')=='primary'}
-            if canonical_required-canonical_observed:raise ValueError(f"{clip['id']}: known native causal primary fronts remain unverified in rendered PCM")
-            initial_required=set(source.get('native_mixture_reference',{}).get('initial_front_required_beats',[]))
-            initial_observed={p['beat'] for p in audit.get('measured',[]) if p['role']==role and p.get('view')=='initial_front'}
-            if initial_required-initial_observed:raise ValueError(f"{clip['id']}: known native initial fronts remain unverified in rendered PCM")
-            required=required_bass_views(source)
-            observed_bass={p['beat'] for p in audit.get('measured',[]) if p['role']==role and p.get('view')=='bass_body'}
-            if required['mixture']-observed_bass:
-                raise ValueError(f"{clip['id']}: recovered source bass attacks remain unverified in rendered PCM; review the source window")
-            observed_estimate={p['beat'] for p in audit.get('measured',[]) if p['role']==role and p.get('view')=='estimated_bass'}
-            if required['estimate']-observed_estimate:
-                raise ValueError(f"{clip['id']}: independently visible recovered bass signatures remain unverified")
-            witnesses=source.get('native_estimate_witnesses')or {}
-            independent=[p for p in audit.get('measured',[]) if p['role']==role and p.get('witness_only')]
-            if witnesses:
-                required_views={(b,'native_estimate_mixture')for b in witnesses.get('required_mixture_beats',[])}|{
-                    (b,'native_estimate_estimated')for b in witnesses.get('required_estimated_beats',[])}
-                seen={(p['beat'],p['view']) for p in independent};missing=required_views-seen
-                if missing:raise ValueError(f"{clip['id']}: independently recovered native body witnesses remain unverified")
-                if any(_timing_limit_exceeded(abs(p['delay_seconds']),tolerance_seconds,reference_seconds=max(1.,abs(p['expected_seconds']),abs(p['observed_seconds']))) for p in independent):
-                    raise ValueError(f"{clip['id']}: independently recovered native body witnesses miss their mapped physical reference")
-                body_witnesses.append({'source_id':clip['id'],'role':role,'required_views':sorted(required_views),
-                    'recognized_views':len(seen),'maximum_mapped_body_error_seconds':max((abs(p['delay_seconds']) for p in independent),default=None),
-                    'excluded_from_primary_shared_clock_coincidence':True})
-            # Legacy latency checks retained source offsets. Subtract the
-            # actual shared grid here, so two individually accurate warps
-            # cannot hide different original attack offsets.
-            side={};points={};timestamp_scale=1.
-            for p in audit.get('measured',[]):
-                if p['role']!=role or p.get('witness_only'):continue
-                timestamp_scale=max(timestamp_scale,abs(p['observed_seconds']),abs(p['grid_output_seconds']))
-                error=p['observed_seconds']-p['grid_output_seconds']
-                points.setdefault(p['beat'],[]).append(error)
-                if p['beat'] not in side or abs(error)>abs(side[p['beat']]):side[p['beat']]=error
+            side, points, timestamp_scale, witnesses = measured_attack_side(clip, role, tolerance_seconds)
+            body_witnesses.extend(witnesses)
             sides.append(side)
             observations.append(points)
             timestamp_scales.append(timestamp_scale)
         common=sorted(set(sides[0])&set(sides[1]));beats=int(edge['beats'])
         side_maxima=[max((abs(v) for v in side.values()),default=None) for side in sides]
-        sparse=len(common)<min(8,beats-1)
+        sparse=len(common)<paired_floor(beats)
         if sparse and (not common or min(map(len,sides))<8 or any(v is None or _timing_limit_exceeded(v,tolerance_seconds/2,reference_seconds=scale)for v,scale in zip(side_maxima,timestamp_scales))):
             failure = ValueError(f"{edge['from']} → {edge['to']}: no adequate shared acoustic attack evidence")
             failure.evidence = {'stage': 'paired deck attack coverage',

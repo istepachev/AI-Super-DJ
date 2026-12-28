@@ -175,7 +175,7 @@ def _structural_features(mono,times,begin,end):
     return np.hstack((en,np.asarray(chroma)*5.))
 
 
-def _multiscale_meter(mono,times,period,old_downbeats,prior_reason):
+def _multiscale_meter(mono,times,period,old_downbeats,prior_reason,*,beats_per_bar=4):
     """Use phrase-scale spectral changes, not strongest individual percussion.
 
     A loud pickup can dominate one-quarter energy change just before a bar.
@@ -184,32 +184,35 @@ def _multiscale_meter(mono,times,period,old_downbeats,prior_reason):
     spectral features or locate the independent boundaries.
     """
     from .native_onset_grid import UnconfirmedGrid,_nearest
-    votes=[0]*4
+    m=beats_per_bar
+    if type(m) is not int or m not in (3,4):
+        raise UnconfirmedGrid('Unsupported source meter')
+    votes=[0]*m
     for t in old_downbeats:
         i=_nearest(times,t)
-        if abs(times[i]-t)<=.125*period:votes[i%4]+=1
+        if abs(times[i]-t)<=.125*period:votes[i%m]+=1
     phase=int(np.argmax(votes));n=sum(votes)
     if n<12 or votes[phase]<.80*n:raise UnconfirmedGrid('Multiband clock lacks a consistent existing model downbeat association')
     tests=[]
     for begin,end in ((-.050,.050),(.010,.080)):
         f=_structural_features(mono,times,begin,end)
-        for width in (4,8):
+        for width in (m,2*m):
             score=np.zeros(len(times))
             for i in range(width,len(times)-width):
                 score[i]=np.linalg.norm(np.mean(f[i:i+width],axis=0)-np.mean(f[i-width:i],axis=0))
-            peaks,_=find_peaks(score,distance=4)
+            peaks,_=find_peaks(score,distance=m)
             if len(peaks)<12:continue
             selected=[int(i) for i in peaks if score[i]>=np.percentile(score[peaks],80) and score[i]>1e-6]
-            scores=[sum(float(score[i]) for i in selected if i%4==j) for j in range(4)]
-            counts=[sum(i%4==j for i in selected) for j in range(4)];winner=int(np.argmax(scores));other=max(scores[j] for j in range(4) if j!=winner)
-            agrees=bool(winner==phase and counts[phase]>=3 and len({i//16 for i in selected if i%4==phase})>=3 and scores[phase]>=1.08*other)
-            tests.append({'source_feature_window_seconds':[begin,end],'contrast_quarters_each_side':width,'scores_mod4':scores,
-                'counts_mod4':counts,'winning_phase_mod4':winner,'selected_boundary_indices':selected,'supports_existing_phase':agrees})
+            scores=[sum(float(score[i]) for i in selected if i%m==j) for j in range(m)]
+            counts=[sum(i%m==j for i in selected) for j in range(m)];winner=int(np.argmax(scores));other=max(scores[j] for j in range(m) if j!=winner)
+            agrees=bool(winner==phase and counts[phase]>=3 and len({i//(4*m) for i in selected if i%m==phase})>=3 and scores[phase]>=1.08*other)
+            tests.append({'source_feature_window_seconds':[begin,end],'contrast_quarters_each_side':width,f'scores_mod{m}':scores,
+                f'counts_mod{m}':counts,f'winning_phase_mod{m}':winner,'selected_boundary_indices':selected,'supports_existing_phase':agrees})
     good=[t for t in tests if t['supports_existing_phase']]
     if (len(good)<3 or len({t['contrast_quarters_each_side'] for t in good})!=2 or
             len({tuple(t['source_feature_window_seconds']) for t in good})!=2):
         raise UnconfirmedGrid('Independent multiscale source structure does not establish existing bar phase on corrected quarter lattice')
-    return {'phase_mod4':phase,'old_model_downbeat_phase_votes':votes,'single_quarter_structure_refusal':str(prior_reason),
+    return {f'phase_mod{m}':phase,'old_model_downbeat_phase_votes':votes,'single_quarter_structure_refusal':str(prior_reason),
         'multiscale_source_structure_tests':tests,'agreement_basis':'existing model phase plus independent multiscale source spectral/chroma boundaries; not human bar verification'}
 
 
@@ -284,9 +287,10 @@ def review_multiband(base,native,mono,views,sr,nominal,duration,original_beats,o
         else:off_model+=1
     if len(mapped)<.65*len(samples) or sum(mapped.values())<.75*len(original_beats):
         raise UnconfirmedGrid('Multiband quarter association ambiguous or octave disagreement with source model')
-    try:meter=_meter_evidence(mono,times,p,original_downbeats)
-    except UnconfirmedGrid as exc:meter=_multiscale_meter(mono,times,p,original_downbeats,exc)
-    indices=list(range(meter['phase_mod4'],len(samples),4))
+    m=base.get('beats_per_bar',4)
+    try:meter=_meter_evidence(mono,times,p,original_downbeats,beats_per_bar=m)
+    except UnconfirmedGrid as exc:meter=_multiscale_meter(mono,times,p,original_downbeats,exc,beats_per_bar=m)
+    indices=list(range(meter[f'phase_mod{m}'],len(samples),m))
     result={**base,'method':'independent upper/bright source search; original-rate causal raw-front clock; separate low-body evidence; withheld distributed validation',
         'status':CONFIRMED,'corrected_beat_samples':samples,'corrected_beats_seconds':times,'downbeat_indices':indices,'corrected_bpm':60/p,
         'source_clock_period_seconds':p,'causal_clock_intercept_seconds':a,'observations':observations,'meter_evidence':meter,

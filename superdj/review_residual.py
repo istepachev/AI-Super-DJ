@@ -90,7 +90,7 @@ def _echo_proof(source, drums, c, rate, previous, drum_start):
     return proof
 
 
-def recover_short_rises(source, drums, observations, rate, *, drum_start=0):
+def recover_short_rises(source, drums, observations, rate, *, drum_start=0, fast=False):
     """Recover dual-band high arrivals and local decaying percussion.
 
     Never overwrite existing attacks, assign a grid value to a missing frame
@@ -106,12 +106,13 @@ def recover_short_rises(source, drums, observations, rate, *, drum_start=0):
         raise ValueError("Invalid source or time base")
     q = np.array([r["guide"] for r in result])
     if (len(q)<4 or len(q)%4 or q.dtype.kind not in "iu" or q[0]<drum_start
-            or q[-1] >= len(drums)+drum_start or np.any(np.diff(q.astype(np.int64)) < .09*rate)
+            or q[-1] >= len(drums)+drum_start
+            or np.any(np.diff(q.astype(np.int64)) < (.06 if fast else .09)*rate)
             or any(r["slot"] != t for t,r in enumerate(result))):
         raise ValueError("Invalid event clock")
     pad, half = round(.15*rate),round(.050*rate)
     for t,r in enumerate(result):
-        if r["event"] is not None:
+        if r["event"] is not None or r.get('clipped') or r.get('locked') or r.get('manual'):
             continue
         k = int(q[t])
         p = k-drum_start

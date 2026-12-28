@@ -1,0 +1,1805 @@
+diff --git a/superdj/analysis.py b/superdj/analysis.py
+--- a/superdj/analysis.py
++++ b/superdj/analysis.py
+@@ -455 +455,2 @@
+-        model_meter_accepted=meter.get('accepted') is True and meter.get('meter')==4,
++        model_meter_accepted=meter.get('accepted') is True and meter.get('meter') in (3,4),
++        beats_per_bar=meter.get('meter'),
+@@ -726 +727,2 @@
+-                    model_meter_accepted=meter.get('accepted') is True and meter.get('meter')==4,model_duration=duration)
++                    model_meter_accepted=meter.get('accepted') is True and meter.get('meter') in (3,4),
++                    beats_per_bar=meter.get('meter'),model_duration=duration)
+@@ -732 +734 @@
+-        elif grid is not None and grid_info.get('human_reviewed') and diagnostics.get('meter_declared')==4:
++        elif grid is not None and grid_info.get('human_reviewed') and diagnostics.get('meter_declared') in (3,4):
+@@ -737 +739 @@
+-                    model_meter_accepted=True,model_duration=duration)
++                    model_meter_accepted=True,beats_per_bar=diagnostics['meter_declared'],model_duration=duration)
+diff --git a/superdj/kick_grid.py b/superdj/kick_grid.py
+--- a/superdj/kick_grid.py
++++ b/superdj/kick_grid.py
+@@ -614,0 +615,64 @@
++def measured_attack_side(clip, role, tolerance_seconds=.003):
++    """Read frozen measurements for one deck, including mandatory native views.
++
++    Used by the final paired test and by the earlier sequential check. Keep all
++    views per beat for cross-deck comparison. Body witnesses have their own
++    physical reference and cannot count toward primary clock coincidence.
++    """
++    from .integrity import _timing_limit_exceeded
++    from .source_observability import required_bass_views
++
++    warp = clip.get('warp') or {}
++    audit = warp.get('post_render_transient_audit', {}).get('final', {})
++    source = warp.get('source_kick_alignment', {}).get(role, {})
++    contract = source.get('native_mixture_reference') or {}
++    measured = [p for p in audit.get('measured', []) if p['role'] == role]
++    seen = {(p['beat'], p.get('view')) for p in measured if not p.get('witness_only')}
++
++    def require(view, beats, message):
++        if any((beat, view) not in seen for beat in beats):
++            raise ValueError(f"{clip['id']}: {message}")
++
++    require('primary', contract.get('canonical_primary_required_beats', []),
++            'known native causal primary fronts remain unverified in rendered PCM')
++    require('initial_front', contract.get('initial_front_required_beats', []),
++            'known native initial fronts remain unverified in rendered PCM')
++    required = required_bass_views(source)
++    require('bass_body', required['mixture'],
++            'recovered source bass attacks remain unverified in rendered PCM; review the source window')
++    require('estimated_bass', required['estimate'],
++            'independently visible recovered bass signatures remain unverified')
++    witnesses = source.get('native_estimate_witnesses') or {}
++    body_witnesses = []
++    if witnesses:
++        independent = [p for p in measured if p.get('witness_only')]
++        required_views = ({(b, 'native_estimate_mixture') for b in witnesses.get('required_mixture_beats', [])}
++                          | {(b, 'native_estimate_estimated') for b in witnesses.get('required_estimated_beats', [])})
++        observed = {(p['beat'], p['view']) for p in independent}
++        if required_views - observed:
++            raise ValueError(f"{clip['id']}: independently recovered native body witnesses remain unverified")
++        if any(_timing_limit_exceeded(abs(p['delay_seconds']), tolerance_seconds,
++                                      reference_seconds=max(1., abs(p['expected_seconds']), abs(p['observed_seconds'])))
++               for p in independent):
++            raise ValueError(f"{clip['id']}: independently recovered native body witnesses miss their mapped physical reference")
++        body_witnesses.append(dict(source_id=clip['id'], role=role, required_views=sorted(required_views),
++                                   recognized_views=len(observed), excluded_from_primary_shared_clock_coincidence=True,
++                                   maximum_mapped_body_error_seconds=max(
++                                       (abs(p['delay_seconds']) for p in independent), default=None)))
++
++    # The earlier latency audit can retain native offsets. Use the actual
++    # shared clock here, even when the peak matched its source perfectly.
++    points = {}
++    timestamp_scale = 1.
++    for p in measured:
++        if p.get('witness_only'):
++            continue
++        observed, grid = p['observed_seconds'], p['grid_output_seconds']
++        if not math.isfinite(observed) or not math.isfinite(grid):
++            raise ValueError('Non-finite measured attack timestamp')
++        timestamp_scale = max(timestamp_scale, abs(observed), abs(grid))
++        points.setdefault(p['beat'], []).append(observed - grid)
++    side = {beat: max(values, key=abs) for beat, values in points.items()}
++    return side, points, timestamp_scale, body_witnesses
++
++
+@@ -617,0 +682 @@
++    from .pulse_preflight import paired_floor
+@@ -623,38 +688,2 @@
+-            audit=(clip.get('warp') or {}).get('post_render_transient_audit',{}).get('final',{})
+-            from .source_observability import required_bass_views
+-            source=(clip.get('warp') or {}).get('source_kick_alignment',{}).get(role,{})
+-            canonical_required=set(source.get('native_mixture_reference',{}).get('canonical_primary_required_beats',[]))
+-            canonical_observed={p['beat'] for p in audit.get('measured',[]) if p['role']==role and p.get('view')=='primary'}
+-            if canonical_required-canonical_observed:raise ValueError(f"{clip['id']}: known native causal primary fronts remain unverified in rendered PCM")
+-            initial_required=set(source.get('native_mixture_reference',{}).get('initial_front_required_beats',[]))
+-            initial_observed={p['beat'] for p in audit.get('measured',[]) if p['role']==role and p.get('view')=='initial_front'}
+-            if initial_required-initial_observed:raise ValueError(f"{clip['id']}: known native initial fronts remain unverified in rendered PCM")
+-            required=required_bass_views(source)
+-            observed_bass={p['beat'] for p in audit.get('measured',[]) if p['role']==role and p.get('view')=='bass_body'}
+-            if required['mixture']-observed_bass:
+-                raise ValueError(f"{clip['id']}: recovered source bass attacks remain unverified in rendered PCM; review the source window")
+-            observed_estimate={p['beat'] for p in audit.get('measured',[]) if p['role']==role and p.get('view')=='estimated_bass'}
+-            if required['estimate']-observed_estimate:
+-                raise ValueError(f"{clip['id']}: independently visible recovered bass signatures remain unverified")
+-            witnesses=source.get('native_estimate_witnesses')or {}
+-            independent=[p for p in audit.get('measured',[]) if p['role']==role and p.get('witness_only')]
+-            if witnesses:
+-                required_views={(b,'native_estimate_mixture')for b in witnesses.get('required_mixture_beats',[])}|{
+-                    (b,'native_estimate_estimated')for b in witnesses.get('required_estimated_beats',[])}
+-                seen={(p['beat'],p['view']) for p in independent};missing=required_views-seen
+-                if missing:raise ValueError(f"{clip['id']}: independently recovered native body witnesses remain unverified")
+-                if any(_timing_limit_exceeded(abs(p['delay_seconds']),tolerance_seconds,reference_seconds=max(1.,abs(p['expected_seconds']),abs(p['observed_seconds']))) for p in independent):
+-                    raise ValueError(f"{clip['id']}: independently recovered native body witnesses miss their mapped physical reference")
+-                body_witnesses.append({'source_id':clip['id'],'role':role,'required_views':sorted(required_views),
+-                    'recognized_views':len(seen),'maximum_mapped_body_error_seconds':max((abs(p['delay_seconds']) for p in independent),default=None),
+-                    'excluded_from_primary_shared_clock_coincidence':True})
+-            # Legacy latency checks retained source offsets. Subtract the
+-            # actual shared grid here, so two individually accurate warps
+-            # cannot hide different original attack offsets.
+-            side={};points={};timestamp_scale=1.
+-            for p in audit.get('measured',[]):
+-                if p['role']!=role or p.get('witness_only'):continue
+-                timestamp_scale=max(timestamp_scale,abs(p['observed_seconds']),abs(p['grid_output_seconds']))
+-                error=p['observed_seconds']-p['grid_output_seconds']
+-                points.setdefault(p['beat'],[]).append(error)
+-                if p['beat'] not in side or abs(error)>abs(side[p['beat']]):side[p['beat']]=error
++            side, points, timestamp_scale, witnesses = measured_attack_side(clip, role, tolerance_seconds)
++            body_witnesses.extend(witnesses)
+@@ -666 +695 @@
+-        sparse=len(common)<min(8,beats-1)
++        sparse=len(common)<paired_floor(beats)
+diff --git a/superdj/paired_layers.py b/superdj/paired_layers.py
+new file mode 100644
+--- /dev/null
++++ b/superdj/paired_layers.py
+@@ -0,0 +1,278 @@
++"""Cross-check sub-beat transients on two actual decks before their handoff.
++
++Keep the existing quarter-note clock and every downstream rhythm/energy gate.
++Evidence is bound to the exact local samples, including later deck corrections.
++"""
++from __future__ import annotations
++
++import hashlib
++from collections import Counter
++
++import numpy as np
++import soundfile as sf
++from scipy.signal import butter, sosfiltfilt
++
++from .review_layers import lock_review_cell, review_layers, shift_review_band
++from .source_deck_fronts import _match
++
++EPOCH = "paired-layers-v1"
++
++
++def _fingerprint(patch):
++    return hashlib.sha256(np.asarray(patch, dtype="<f4").tobytes()).hexdigest()
++
++
++def observe(source, deck, source_frames, controls, rate):
++    """Use the source grid only to find windows, never as observed attacks."""
++    radius = round(.14 * rate)
++    if (rate < 16000 or len(source_frames) != len(controls) or
++            not np.all(np.diff(controls) > 0) or not np.all(np.diff(source_frames) > 0)):
++        return []
++    evidence = []
++    for slot in range(1, len(controls)-1):
++        if slot % 4 == 0:
++            continue
++        target, native = int(controls[slot]), int(source_frames[slot])
++        if min(native, len(source)-native, target, len(deck)-target) < radius:
++            continue
++        hits = review_layers(source, deck, native, target, rate)
++        if hits:
++            evidence.append(dict(slot=slot, target=target, hits=hits,
++                                 pcm=_fingerprint(deck[target-radius:target+radius])))
++    return evidence
++
++
++def measure_windows(source_path, deck_path, warp, windows, rate):
++    """Collect small witnesses before rolling storage releases the native clip."""
++    evidence = {}
++    with sf.SoundFile(source_path) as source, sf.SoundFile(deck_path) as output:
++        if any(f.channels != 2 or f.samplerate != rate for f in (source, output)):
++            return evidence
++        for role, window in windows.items():
++            if not window or not window.clock:
++                continue
++            clock = window.clock
++            mapping = warp["input_output_beat_mapping"][role]
++            controls = clock["output_frames"]
++            length = int(controls[-1])
++            origin = 0 if role == "head" else output.frames-length
++            if (not mapping or origin < 0 or len(mapping) != clock["beats"]+1 or
++                    [round(p["output_seconds"]*rate)-origin for p in mapping] != controls[::4]):
++                continue
++            native = np.interp(clock["phase"], np.arange(len(mapping)),
++                               [p["source_seconds"] for p in mapping])
++            native = np.rint((native-warp["trim_start_seconds"])*rate).astype(int)
++            first, last = max(0, int(native[0])), min(source.frames, int(native[-1]))
++            if first >= last:
++                continue
++            source.seek(first)
++            output.seek(origin)
++            evidence[role] = observe(source.read(last-first, dtype="float32"),
++                                     output.read(length, dtype="float32"),
++                                     native-first, controls, rate)
++    return evidence
++
++
++def _lag(before, after, rate, band, offset):
++    """Match the moving or protected component independently of the other."""
++    if isinstance(band, tuple):
++        kind = "bandpass"
++    else:
++        kind = "highpass" if band > 0 else "lowpass"
++        band = abs(band)
++    filt = butter(5, band, btype=kind, fs=rate, output="sos")
++    src, dst = (sosfiltfilt(filt, x.astype("float64"), axis=0) for x in (before, after))
++    centre = len(dst)//2
++    pad, end = round(.00045*rate), round(.01156*rate)
++    reach = max(abs(offset)+round(.003*rate), round(.015*rate))
++    ref = src[centre-pad+offset:centre+end+offset]
++    span = dst[centre-pad-reach:centre+end+reach]
++    pos, peak, other = _match(span, ref, round(.00054*rate))
++    return dict(lag=pos-reach, score=peak, competitor=other)
++
++
++def _upper(patch, rate, shift):
++    centre = len(patch)//2
++    result, start, component = shift_review_band(patch, rate, centre+shift, centre, low=1650)
++    moved = _lag(patch, result, rate, 2400, shift)
++    mid = _lag(patch, result, rate, (250, 1000), 0)
++    bass = _lag(patch, result, rate, -185, 0)
++    if (moved["lag"] or moved["score"] < .90 or moved["competitor"] > .4 or
++            any(r["lag"] or r["score"] < .999 for r in (mid, bass))):
++        raise ValueError("Upper component cannot be isolated from the protected onset")
++    check = patch.astype("float64")
++    check[start:start+len(component)] -= component
++    check[start-shift:start-shift+len(component)] += component
++    if np.max(np.abs(check-result)) > 4e-8:
++        raise ValueError("Unexpected change outside the selected component")
++    return result, dict(upper=moved, mid=mid, bass=bass)
++
++
++def _isolated(patch, rate, shift, gap):
++    centre = len(patch)//2
++    # A sharp high-frequency edge can ride over a sustained low note.
++    # Whole-deck translation is unsafe when it would move that note too.
++    bass = sosfiltfilt(butter(5, 185, btype="lowpass", fs=rate, output="sos"),
++                       patch.astype("float64"), axis=0)
++    hit = centre+shift
++    prior = bass[hit-round(.032*rate):hit-round(.008*rate)]
++    onset = patch[hit:hit+round(.012*rate)]
++    if np.mean(prior**2) > .005*np.mean(onset**2):
++        raise ValueError("Sustained bass under isolated attack")
++    start, body, _ = lock_review_cell(patch, rate, centre+shift, centre,
++                                     centre-gap, centre+gap)
++    result = patch.copy()
++    result[start:start+len(body)] = body
++    extent = round(.0088*rate)
++    ref = patch[centre+shift-extent:centre+shift+extent].astype("float64")
++    reach = abs(shift)+round(.009*rate)
++    pos, peak, other = _match(result[centre-extent-reach:centre+extent+reach].astype("float64"),
++                              ref, round(.00054*rate))
++    if pos != reach or peak < .999 or other >= .8:
++        raise ValueError("Ambiguous isolated hit after transport")
++    return result, dict(stereo=dict(lag=pos-reach, score=peak, competitor=other))
++
++
++def _proposal(slot, hits, peer, rate):
++    near = round(.0006 * rate)
++    reference = [h for h in peer if abs(h["offset"]) <= near and h["correlation"] >= .80]
++    if len(reference) != 1:
++        return None
++    if len(hits) == 1:
++        event = hits[0]
++        if event["rise_db"] < 6 or event["correlation"] < .95:
++            return None
++        mode = "isolated"
++    elif len(hits) == 2 and slot % 4 == 2:
++        first, event = hits
++        if (abs(first["offset"]) > near or first["correlation"] < .90 or
++                event["power_db"] < first["power_db"]+6 or event["correlation"] < .90 or
++                event["offset"] <= 0):
++            return None
++        mode = "upper"
++    else:
++        return None
++    if not .003*rate < abs(event["offset"]) <= .025*rate:
++        return None
++    return mode, event, reference[0]
++
++
++def align_pair(decks, voices, evidence, controls, rate):
++    """Choose one moving side per cell. Never overwrite the original decks."""
++    result = list(decks)
++    report = dict(algorithm=EPOCH, edits=[], skipped={}, paired_cells=0)
++    skipped = Counter()
++    radius = round(.14*rate)
++    guard = round(.05*rate)
++    rows = [{row["slot"]: row for row in side} for side in evidence]
++    for slot in sorted(rows[0].keys() & rows[1].keys()):
++        if slot % 4 == 0 or not 0 < slot < len(controls)-1:
++            continue
++        t = int(controls[slot])
++        region = slice(t-radius, t+radius)
++        if (t < radius or t+radius > min(map(len, decks)) or
++                any(row[slot]["target"] != t or row[slot]["pcm"] != _fingerprint(x[region])
++                    for row, x in zip(rows, decks))):
++            skipped["changed_pcm"] += 1
++            continue
++        report["paired_cells"] += 1
++        hits = [side[slot]["hits"] for side in rows]
++        choices = [(j, option) for j in (0, 1)
++                   if (option := _proposal(slot, hits[j], hits[1-j], rate))]
++        if len(choices) != 1:
++            continue
++        j, (mode, event, reference) = choices[0]
++        shift = event["offset"]
++        # A regular native displacement can be swing. Preserve it unless
++        # there is independent evidence of a separate upper layer.
++        if (mode == "isolated" and abs(event["native_offset"]) > .003*rate and
++                sum(any(abs(event["native_offset"]-r["native_offset"]) < .002*rate
++                        for r in rows[j].get(k, {}).get("hits", []))
++                    for k in (slot-8, slot-4, slot+4, slot+8)) >= 2):
++            skipped["native_pattern"] += 1
++            continue
++        patch = decks[j][region]
++        vocal = voices[j]
++        if vocal is not None and np.sum(vocal[region]**2) > .001*np.sum(patch**2):
++            skipped["foreground"] += 1
++            continue
++        spacing = min(radius, t-int(controls[slot-1]), int(controls[slot+1])-t)
++        gap = spacing-guard
++        if gap <= 0:
++            continue
++        try:
++            if mode == "upper":
++                fixed, proof = _upper(patch, rate, shift)
++            else:
++                fixed, proof = _isolated(patch, rate, shift, spacing)
++        except ValueError:
++            skipped["unverified"] += 1
++            continue
++        if (not np.isfinite(fixed).all() or np.max(np.abs(fixed)) >= 1 or
++                not np.array_equal(fixed[:radius-gap], patch[:radius-gap]) or
++                not np.array_equal(fixed[radius+gap:], patch[radius+gap:])):
++            skipped["guard"] += 1
++            continue
++        changed = np.any(fixed != patch, axis=1)
++        if not np.array_equal(result[j][region][changed], patch[changed]):
++            skipped["overlapping_edits"] += 1
++            continue
++        if result[j] is decks[j]:
++            result[j] = decks[j].copy()
++        result[j][region][changed] = fixed[changed]
++        report["edits"].append(dict(slot=slot, deck="AB"[j], target=t, mode=mode,
++                                    before=shift, native=event["native_offset"],
++                                    source_match=event["correlation"], after=0,
++                                    peer=reference["offset"], verification=proof))
++    report["skipped"] = dict(skipped)
++    return (*result, report)
++
++
++def pcm_key(decks, controls, rate):
++    """Bind a reviewed edit list to both actual inputs and their timing."""
++    digest = hashlib.sha256(np.asarray([rate, *controls], dtype="<i8").tobytes())
++    for audio in decks:
++        digest.update(_fingerprint(audio).encode("ascii"))
++    return digest.hexdigest()
++
++
++def replay_reviewed(decks, controls, rate, review):
++    """Reproduce a human-reviewed stereo pair only on the exact PCM and clock.
++
++    A reviewed edit can authorize an intentional displacement or a masked hit
++    that must be left alone during automatic selection. Both resulting streams
++    must match the reviewed output before they may reach the ordinary mixer.
++    """
++    if (len(decks) != 2 or len(controls) < 2 or controls[0] != 0
++            or not np.all(np.diff(controls) > 0) or
++            any(x.shape != (controls[-1], 2) or x.dtype != np.float32
++                or not np.isfinite(x).all() for x in decks)):
++        raise ValueError("Expected finite float32 stereo decks on the shared clock")
++    if review["input"] != pcm_key(decks, controls, rate):
++        raise ValueError("Reviewed attacks belong to different decks or controls")
++    result = [x.copy() for x in decks]
++    bands = {"upper": (1650, None), "mid": (220, 1520), "clap": (475, None)}
++    seen = set()
++    for edit in review["edits"]:
++        lane, slot, shift, mode = (edit[k] for k in ("deck", "slot", "before", "mode"))
++        if (lane not in ("A", "B") or type(slot) is not int or
++                not 0 < slot < len(controls)-1 or type(shift) is not int or
++                (lane, slot) in seen or not 0 < abs(shift) <= .025*rate):
++            raise ValueError("Invalid reviewed attack")
++        seen.add((lane, slot))
++        j = "AB".index(lane)
++        t = int(controls[slot])
++        if mode == "isolated":
++            start, part, _ = lock_review_cell(result[j], rate, t+shift, t,
++                                               int(controls[slot-1]), int(controls[slot+1]))
++            result[j][start:start+len(part)] = part
++        elif mode in bands:
++            low, high = bands[mode]
++            result[j], _, _ = shift_review_band(result[j], rate, t+shift, t, low=low,
++                                                 high=high, end_before=t if mode == "clap" else None)
++        else:
++            raise ValueError("Unknown reviewed attack mode")
++    if pcm_key(result, controls, rate) != review["output"]:
++        raise ValueError("Replayed samples differ from reviewed audio")
++    return (*result, dict(algorithm=EPOCH, reviewed=True, edits=review["edits"],
++                          input=review["input"], output=review["output"]))
+diff --git a/superdj/percussion.py b/superdj/percussion.py
+--- a/superdj/percussion.py
++++ b/superdj/percussion.py
+@@ -346,0 +347 @@
++    from .pulse_blend import coverage_refusal, fixed_delay_refusal
+@@ -412,0 +414 @@
++        mixed_drums = None
+@@ -477,2 +479,14 @@
+-            if covered<minimum_count or (maximum is None and minimum_count) or (maximum is not None and maximum>.003):
+-                estimates,_=final_drum_estimates(corrected,corrected,sample_rate,Path(directory)/f'view-{attempt}',ffmpeg=ffmpeg);fresh=template_attack_rows(np.pad(estimates['drums_out'],((pad,pad),(0,0))),sample_rate,[t+.2 for t in centres],templates,attack_band_hz=band,minimum_correlation=minimum)
++            need_fresh = (covered < minimum_count or (maximum is None and minimum_count)
++                          or (maximum is not None and maximum > .003))
++            fixed = need_fresh and fixed_delay_refusal(
++                rows, centres, observable, required,
++                allow_residual=allow_pitch_changing_residual, attempt=attempt)
++            if need_fresh and not fixed:
++                # The corrected mixture is constant throughout this attempt.
++                # Remeasure each template, resetting the view after any repair.
++                if mixed_drums is None:
++                    estimates,_ = final_drum_estimates(
++                        corrected, corrected, sample_rate, Path(directory)/f'view-{attempt}', ffmpeg=ffmpeg)
++                    mixed_drums = estimates['drums_out']
++                    del estimates
++                fresh=template_attack_rows(np.pad(mixed_drums,((pad,pad),(0,0))),sample_rate,[t+.2 for t in centres],templates,attack_band_hz=band,minimum_correlation=minimum)
+@@ -484 +498,5 @@
+-            if required-{r['seconds'] for r in measured}:raise ValueError('Known native initial fronts remain unverified in the actual blend; review the source window' if role.endswith(':initial_front') else 'Recovered bass attacks remain unverified in the actual blend; review the source window')
++            missing = coverage_refusal(
++                role, band, centres, observable, required, measured, minimum_count,
++                sample_rate, attempt=attempt, used_fresh=fresh is not None)
++            if missing is not None:
++                raise missing
+@@ -486 +503,0 @@
+-            if len(verified_native)<minimum_count:raise ValueError('Combined percussion fronts remain unverified; review the source window')
+@@ -494,0 +512 @@
++                            'fixed_before_fresh_estimate':bool(fixed),
+diff --git a/superdj/pulse_anchors.py b/superdj/pulse_anchors.py
+--- a/superdj/pulse_anchors.py
++++ b/superdj/pulse_anchors.py
+@@ -57,0 +58 @@
++
+diff --git a/superdj/pulse_audit.py b/superdj/pulse_audit.py
+--- a/superdj/pulse_audit.py
++++ b/superdj/pulse_audit.py
+@@ -242,0 +243 @@
++
+diff --git a/superdj/pulse_bar_clock.py b/superdj/pulse_bar_clock.py
+--- a/superdj/pulse_bar_clock.py
++++ b/superdj/pulse_bar_clock.py
+@@ -189,0 +190 @@
++
+diff --git a/superdj/pulse_bass.py b/superdj/pulse_bass.py
+--- a/superdj/pulse_bass.py
++++ b/superdj/pulse_bass.py
+@@ -237,0 +238 @@
++
+diff --git a/superdj/pulse_clock.py b/superdj/pulse_clock.py
+--- a/superdj/pulse_clock.py
++++ b/superdj/pulse_clock.py
+@@ -132,0 +133 @@
++
+diff --git a/superdj/pulse_consensus.py b/superdj/pulse_consensus.py
+--- a/superdj/pulse_consensus.py
++++ b/superdj/pulse_consensus.py
+@@ -138,0 +139 @@
++
+diff --git a/superdj/pulse_cycle.py b/superdj/pulse_cycle.py
+--- a/superdj/pulse_cycle.py
++++ b/superdj/pulse_cycle.py
+@@ -105,0 +106 @@
++
+diff --git a/superdj/pulse_edges.py b/superdj/pulse_edges.py
+--- a/superdj/pulse_edges.py
++++ b/superdj/pulse_edges.py
+@@ -238,0 +239 @@
++
+diff --git a/superdj/pulse_flanks.py b/superdj/pulse_flanks.py
+--- a/superdj/pulse_flanks.py
++++ b/superdj/pulse_flanks.py
+@@ -175,0 +176 @@
++
+diff --git a/superdj/pulse_foreground.py b/superdj/pulse_foreground.py
+--- a/superdj/pulse_foreground.py
++++ b/superdj/pulse_foreground.py
+@@ -346,0 +347 @@
++
+diff --git a/superdj/pulse_instruments.py b/superdj/pulse_instruments.py
+--- a/superdj/pulse_instruments.py
++++ b/superdj/pulse_instruments.py
+@@ -161,0 +162 @@
++
+diff --git a/superdj/pulse_lead.py b/superdj/pulse_lead.py
+--- a/superdj/pulse_lead.py
++++ b/superdj/pulse_lead.py
+@@ -111,0 +112 @@
++
+diff --git a/superdj/pulse_lock.py b/superdj/pulse_lock.py
+--- a/superdj/pulse_lock.py
++++ b/superdj/pulse_lock.py
+@@ -161,0 +162 @@
++
+diff --git a/superdj/pulse_map.py b/superdj/pulse_map.py
+--- a/superdj/pulse_map.py
++++ b/superdj/pulse_map.py
+@@ -338,0 +339 @@
++
+diff --git a/superdj/pulse_meter.py b/superdj/pulse_meter.py
+--- a/superdj/pulse_meter.py
++++ b/superdj/pulse_meter.py
+@@ -111,0 +112 @@
++
+diff --git a/superdj/pulse_overlap.py b/superdj/pulse_overlap.py
+--- a/superdj/pulse_overlap.py
++++ b/superdj/pulse_overlap.py
+@@ -256,0 +257 @@
++
+diff --git a/superdj/pulse_preflight.py b/superdj/pulse_preflight.py
+--- a/superdj/pulse_preflight.py
++++ b/superdj/pulse_preflight.py
+@@ -147 +147 @@
+-    from .pulse_isolated import isolated_source_targets
++    from .sync import isolated_source_targets
+@@ -297,0 +298 @@
++
+diff --git a/superdj/pulse_ramp.py b/superdj/pulse_ramp.py
+--- a/superdj/pulse_ramp.py
++++ b/superdj/pulse_ramp.py
+@@ -247,0 +248 @@
++
+diff --git a/superdj/pulse_reclock.py b/superdj/pulse_reclock.py
+--- a/superdj/pulse_reclock.py
++++ b/superdj/pulse_reclock.py
+@@ -175,0 +176 @@
++
+diff --git a/superdj/pulse_repeats.py b/superdj/pulse_repeats.py
+--- a/superdj/pulse_repeats.py
++++ b/superdj/pulse_repeats.py
+@@ -130,0 +131 @@
++
+diff --git a/superdj/pulse_stability.py b/superdj/pulse_stability.py
+--- a/superdj/pulse_stability.py
++++ b/superdj/pulse_stability.py
+@@ -93,0 +94 @@
++
+diff --git a/superdj/pulse_transfer.py b/superdj/pulse_transfer.py
+--- a/superdj/pulse_transfer.py
++++ b/superdj/pulse_transfer.py
+@@ -171,0 +172 @@
++
+diff --git a/superdj/render.py b/superdj/render.py
+--- a/superdj/render.py
++++ b/superdj/render.py
+@@ -1050,0 +1051,5 @@
++        if edge.get('reviewed_layers') is not None and (
++                plan.get('style') != 'zhilin' or allow_pitch_changing_residual
++                or transition.get('tempo_technique') != 'shared_phase_sync'
++                or not transition.get('shared_clock')):
++            raise RenderError('Reviewed layers require pitch-preserving Zhilin SYNC')
+@@ -1073,0 +1079,4 @@
++    from . import paired_layers
++    align_layers = plan.get('style') == 'zhilin' and not allow_pitch_changing_residual
++    if align_layers:
++        render_controls['paired_layers'] = paired_layers.EPOCH
+@@ -1087 +1095,0 @@
+-        clips = []
+@@ -1143,0 +1152,2 @@
++        from .pulse_map import handles, source_cells
++        trim_context = None
+@@ -1145,0 +1156,2 @@
++            if head[identity] or tail[identity]:
++                trim_context = handles(original,first_frame,end_frame,gain)
+@@ -1184,0 +1197,27 @@
++                    from .pulse_preflight import before_stretch
++                    clocks = {role: window.clock
++                              for role, window in (('head', head[identity]), ('tail', tail[identity]))
++                              if window and window.clock}
++                    shared_beats = {role: int(clock['beats']) for role, clock in clocks.items()}
++                    forecast = before_stretch(warp, shared_beats,
++                                              source_path=clip_input, sample_rate=sample_rate,
++                                              allow_native_attack_preservation=allow_native_attack_preservation)
++                    if forecast:
++                        warp['source_pulse_preflight'] = forecast
++                        if rolling_storage and position > start and 'head' in forecast:
++                            from .pulse_preflight import before_incoming
++                            before_incoming(clips[position-1], transitions[position-1], forecast['head'])
++                    if shared_beats:
++                        from .execution import phase
++                        with phase('source_subdivision_preflight'):
++                            warp['source_subdivisions'] = source_cells(
++                                clip_input, warp, kick_evidence, shared_beats, sample_rate,
++                                context=trim_context, beats_per_bar=(record.get('grid') or {}).get('meter') or 4,
++                                output_clocks={role: clock.get('output_frames') for role,clock in clocks.items()},
++                                record=record)
++                            if rolling_storage and position > start and 'head' in shared_beats:
++                                from .pulse_transfer import pair_forecast
++                                early = pair_forecast(clips[position-1].get('warp'), warp,
++                                                      sample_rate, project_incoming=True)
++                                if early:
++                                    transitions[position-1]['before_incoming_subdivisions'] = early
+@@ -1493 +1532,14 @@
+-            clip_input.unlink()
++                if warp.get('source_subdivisions') and not rolling_storage:
++                    from .pulse_transfer import observe_deck
++                    from .execution import phase as measure_stage
++                    with measure_stage('rendered_subdivision_readback'):
++                        warp['rendered_subdivisions'] = observe_deck(
++                            clip_input, clip_output, warp['source_subdivisions'], sample_rate)
++            if (align_layers and not (rolling_storage and warp.get('source_subdivisions'))
++                    and any(w and w.clock for w in (head[identity], tail[identity]))):
++                warp['paired_layers'] = paired_layers.measure_windows(
++                    clip_input, clip_output, warp, {'head': head[identity], 'tail': tail[identity]}, sample_rate)
++            # A rolling deck can still move by integer samples below. Keep
++            # the exact, gain-matched reference only until that decision.
++            if not (rolling_storage and warp.get('source_subdivisions')):
++                clip_input.unlink()
+@@ -1547 +1599 @@
+-        clips.append({"id": identity, "audio_path": str(clip_output), "source_path": str(source_path),
++        prepared_clip = {"id": identity, "audio_path": str(clip_output), "source_path": str(source_path),
+@@ -1560 +1612 @@
+-                      "duration_seconds": sf.info(clip_output).frames / sample_rate})
++                      "duration_seconds": sf.info(clip_output).frames / sample_rate}
+@@ -1562 +1614 @@
+-            clips[-1]["section_policy"] = section
++            prepared_clip["section_policy"] = section
+@@ -1564,2 +1616,2 @@
+-                clips[-1]["rendered_selected_span_in_3_4_minutes"] = 180 <= clips[-1]["duration_seconds"] <= 240
+-            if 'target_solo_seconds' not in section and not clips[-1]["rendered_selected_span_in_3_4_minutes"]:
++                prepared_clip["rendered_selected_span_in_3_4_minutes"] = 180 <= prepared_clip["duration_seconds"] <= 240
++            if 'target_solo_seconds' not in section and not prepared_clip["rendered_selected_span_in_3_4_minutes"]:
+@@ -1570 +1622,4 @@
+-        return {'clip': clips.pop(), 'warnings': warnings[warning_start:],
++        reference = (clip_input if rolling_storage and warp and warp.get('source_subdivisions')
++                     else None)
++        return {'clip': prepared_clip, 'warnings': warnings[warning_start:],
++                **({'pulse_reference': reference} if reference is not None else {}),
+@@ -1584,0 +1640,8 @@
++            # No fader or foreground recipe can add observations to these
++            # already frozen deck audits. Keep the final gate independent.
++            from .transition_quality import preflight_decks
++            from .pulse_transfer import pair_forecast
++            pair = pair_forecast(clips[position-1].get('warp'), clip.get('warp'), sample_rate)
++            if pair:
++                transition['before_handoff_subdivisions'] = pair
++            preflight_decks(clips[position-1:position+1], transition)
+@@ -1624,0 +1688,15 @@
++                    if (align_layers and mode == 'beatmapped_bass_swap'
++                            and transition.get('shared_clock')):
++                        layers = [(track.get('warp') or {}).get('paired_layers', {}).get(role, [])
++                                  for track, role in ((clips[position-1], 'tail'), (clip, 'head'))]
++                        decks = (previous_tail, block)
++                        timing = transition['shared_clock']['output_frames']
++                        review = edges[position-1].get('reviewed_layers')
++                        if review is None:
++                            aligned = paired_layers.align_pair(
++                                decks, (previous_vocal, incoming_vocal), layers, timing, sample_rate)
++                        else:
++                            aligned = paired_layers.replay_reviewed(decks, timing, sample_rate, review)
++                        previous_tail, block, transition['paired_layer_alignment'] = aligned
++                        raw_outgoing, raw_incoming = previous_tail, block
++                        ordinary_transition['paired_layer_alignment'] = transition['paired_layer_alignment']
+@@ -1674 +1752,5 @@
+-                            try:return verify_raw_fronts(pcm,rate,wa,wb,gain,destination,**options)
++                            try:
++                                preflight_decks(clips[position-1:position+1], transition,
++                                                signals=(previous_tail, block), sample_rate=rate,
++                                                style=plan.get('style','default'), beat_phase=beat_phase)
++                                return verify_raw_fronts(pcm,rate,wa,wb,gain,destination,**options)
+@@ -1804,0 +1887,2 @@
++            'paired_layer_epoch': paired_layers.EPOCH if align_layers else None,
++            'reviewed_layers': edges[position-1].get('reviewed_layers'),
+@@ -1821,0 +1906,3 @@
++            if not concurrent and position > start:
++                from .pulse_preflight import before_next_track
++                before_next_track(clips[position-1], transitions[position-1])
+@@ -1884,4 +1971,25 @@
+-            if rolling_storage and allow_native_attack_preservation and not allow_pitch_changing_residual:
+-                from .verified_integer_timing import tighten_deck
+-                from .kick_grid import rendered_attack_audit as audit_deck
+-                tighten_deck(clip, sample_rate, audit_deck)
++            reference = result.pop('pulse_reference', None)
++            try:
++                if rolling_storage and not allow_pitch_changing_residual:
++                    from .verified_integer_timing import tighten_deck
++                    from .kick_grid import rendered_attack_audit as audit_deck
++                    tighten_deck(clip, sample_rate, audit_deck)
++                if reference is not None:
++                    from .pulse_transfer import observe_deck
++                    from .execution import phase as measure_stage
++                    with measure_stage('rendered_subdivision_readback'):
++                        warp = clip['warp']
++                        warp['rendered_subdivisions'] = observe_deck(
++                            reference, clip['audio_path'], warp['source_subdivisions'], sample_rate)
++                    if (not allow_pitch_changing_residual and not allow_native_attack_preservation
++                            and not any(e.get('reviewed_layers') for e in edges[max(0,position-1):position+1])):
++                        from .pulse_lock import refine_interior
++                        with measure_stage('verified_subdivision_alignment'):
++                            refine_interior(clip, reference, sample_rate, audit_deck)
++                    if align_layers:
++                        warp['paired_layers'] = paired_layers.measure_windows(
++                            reference, clip['audio_path'], warp,
++                            {'head': head[identity], 'tail': tail[identity]}, sample_rate)
++            finally:
++                if reference is not None:
++                    reference.unlink()
+diff --git a/superdj/review_percussion.py b/superdj/review_percussion.py
+--- a/superdj/review_percussion.py
++++ b/superdj/review_percussion.py
+@@ -345,0 +346 @@
++
+diff --git a/superdj/subdivision_timing.py b/superdj/subdivision_timing.py
+new file mode 100644
+--- /dev/null
++++ b/superdj/subdivision_timing.py
+@@ -0,0 +1,523 @@
++"""Verify the 'and' of each beat independently of its two quarter-note anchors."""
++from __future__ import annotations
++
++import numpy as np
++
++from .source_deck_fronts import _bright, _change, _match, _transport
++
++
++def _phase_votes(observations, i, period):
++    """Project nearby *measured* native attacks. Alternate accents can differ."""
++    votes = []
++    for row in observations[max(0, i-8):i+9]:
++        s = row.get("source_front")
++        if (s is None or row.get("offset") is None or "competing_offset" in row
++                or row["method"] in ("primary", "unobserved", "insufficient_context")):
++            continue
++        x = row["index"] - i - .5
++        votes.append((x, s - x * period))
++    return votes
++
++
++def _native_middle(observations, i, period, rate):
++    votes = _phase_votes(observations, i, period)
++    # First try all neighbouring beats. With alternating kicks and claps,
++    # use a stable phase of the same metrical position as the left beat.
++    for group in (votes, [v for v in votes if int(v[0]+.5) % 2 == 0]):
++        if len(group) < 4:
++            continue
++        x, y = np.array(group).T
++        support = abs(y-np.median(y)) <= .00048*rate
++        if (support.sum() < max(4, .70*len(group))
++                or not np.any(x[support] < 0) or not np.any(x[support] > 0)):
++            continue
++        slope, origin = np.polyfit(x[support], y[support], 1)
++        if abs(slope) <= .00009*rate:
++            return int(round(origin)), int(support.sum())
++    return None
++
++
++def _leading(change, rate):
++    """Keep the first onset when a louder layer follows a few ms later."""
++    event = _bright(change, rate)
++    centre = len(change)//2
++    if event and event[0]-centre > .004*rate:
++        # Exclude the stronger layer from the energy comparison. Never
++        # create an edge by cutting the waveform before differentiation.
++        early = change.copy()
++        early[centre+round(.0035*rate):] = 0
++        first = _bright(early, rate)
++        if first and abs(first[0]-centre) < .001*rate:
++            return first[0]
++    return event[0] if event else None
++
++
++def measure_eighths(source, deck, quarters, controls, native_bpm, rate):
++    """One row per interval. Controls are local deck frames at 0, 1/4, 1/2, ...
++
++    Only a straight, independently observable source onset and unique transfer
++    can become a correction. Uncertain timing or native swing stays untouched.
++    """
++    frames = np.asarray(controls)
++    if (rate < 16000 or not np.isfinite(native_bpm) or native_bpm <= 0
++            or any(a.ndim != 2 or a.shape[1] != 2 for a in (source, deck))
++            or not len(quarters) or frames.shape != (4*len(quarters)+1,)
++            or frames.dtype.kind not in "iu" or frames[0] < 0 or frames[-1] > len(deck)
++            or np.any(frames[1:] <= frames[:-1])
++            or any(r["index"] != i or r["target"] != frames[4*i]
++                   for i, r in enumerate(quarters))):
++        raise ValueError("Invalid source, deck or phase controls")
++    radius = round(.035*rate)
++    rows = []
++    for i, target in enumerate(frames[2::4]):
++        target = int(target)
++        row = dict(index=i, target=target, offset=None, method="unknown_phase")
++        rows.append(row)
++        fit = _native_middle(quarters, i, rate*60/native_bpm, rate)
++        if fit is None:
++            continue
++        centre, support = fit
++        row.update(source_mid=centre, support=support, method="insufficient_context")
++        if min(centre, len(source)-centre, target, len(deck)-target) < radius:
++            continue
++        src = _change(source[centre-radius:centre+radius])
++        dst = _change(deck[target-radius:target+radius])
++        if not np.isfinite(src).all() or not np.isfinite(dst).all():
++            raise ValueError("Non-finite PCM in subdivision window")
++        onset = _leading(src, rate)
++        row.update(method="unobserved")
++        if onset is None:
++            continue
++        row.update(source_front=centre+onset-radius, native_offset=onset-radius)
++        if abs(onset-radius) > .00035*rate:
++            row.update(method="native_displacement")
++            continue
++        row.update(method="unconfirmed_transfer")
++        match = _transport(src, dst, onset, rate)
++        if not match:
++            continue
++        lag, score = match
++        row.update(matched_offset=lag, correlation=round(score, 6))
++        # Remeasure the actual output change point. The correlation maximum
++        # alone may be several samples away after a speed change.
++        location = target + lag
++        if not radius <= location <= len(deck)-radius:
++            continue
++        observed = _leading(_change(deck[location-radius:location+radius]), rate)
++        if observed is None or abs(observed-radius) > round(.00023*rate):
++            continue
++        offset = lag + observed - radius
++        if abs(offset) <= .010*rate:
++            row.update(method="straight_eighth", offset=offset)
++    return rows
++
++
++def paired_eighths(a, b):
++    """Return edit tables only for shared attacks. Keep original evidence intact."""
++    if not a or len(a) != len(b):
++        raise ValueError("Expected two complete subdivision tables")
++    left, right = [], []
++    for i, (x, y) in enumerate(zip(a, b)):
++        if (x["index"] != i or y["index"] != i
++                or x["target"]-a[0]["target"] != y["target"]-b[0]["target"]):
++            raise ValueError("Mismatched subdivision clocks")
++        confirmed = all(t["method"] == "straight_eighth" and t["offset"] is not None
++                        for t in (x, y))
++        for rows, t in ((left, x), (right, y)):
++            rows.append(t.copy() if confirmed else dict(t, offset=None, method="unpaired"))
++    return left, right
++
++
++def align_eighths(deck, rows, controls, rate, lock_samples):
++    """Isolate each correction between the adjacent sixteenths, with guards."""
++    frames = np.asarray(controls)
++    if (frames.shape != (4*len(rows)+1,) or frames.dtype.kind not in "iu"
++            or frames[0] < 0 or frames[-1] > len(deck) or not rows
++            or np.any(frames[1:] <= frames[:-1]) or rate < 16000
++            or deck.ndim != 2 or deck.shape[1] != 2 or not np.isfinite(deck).all()):
++        raise ValueError("Invalid deck or phase controls")
++    result = deck.copy()
++    edits = []
++    for i, row in enumerate(rows):
++        left, k, right = map(int, frames[4*i+1:4*i+4])
++        off = row["offset"]
++        if (row["index"] != i or row["target"] != k
++                or off is not None and (type(off) is not int or abs(off) > .010*rate
++                                         or row["method"] != "straight_eighth")):
++            raise ValueError("Invalid eighth-note observation")
++        if not off:
++            continue
++        extent = min(k-left, right-k) - round(.015*rate)
++        if extent < round(.060*rate):
++            raise ValueError("Insufficient room to protect adjacent attacks")
++        lo, hi = k-extent, k+extent
++        pcm, joins = lock_samples(deck[lo:hi].copy(), rate, [(extent+off, extent)],
++                                  maximum_shift_seconds=.010)
++        guard = round(.010*rate)
++        if (pcm.shape != deck[lo:hi].shape or not np.isfinite(pcm).all()
++                or np.max(np.abs(pcm)) >= 1
++                or not np.array_equal(pcm[extent-guard:extent+guard], deck[k+off-guard:k+off+guard])
++                or not np.array_equal(pcm[:guard], deck[lo:lo+guard])
++                or not np.array_equal(pcm[-guard:], deck[hi-guard:hi])):
++            raise ValueError("Eighth-note transport damaged protected PCM")
++        result[lo:hi] = pcm
++        edits.append(dict(index=i, start=lo, end=hi, joins_relative_to_start=joins))
++    return result, edits
++
++
++def _review_front(patch, part, rate):
++    if part == 2:
++        return _leading(patch, rate)
++    event = _bright(patch, rate)
++    return int(event[0]) if event else None
++
++
++def _quiet_step(change, guess, rate):
++    """Require agreement of raw stereo change points across short time scales."""
++    cumulative = np.r_[0., np.cumsum(np.mean(change**2, axis=1))]
++    radius = round(.0018*rate)
++    positions = np.arange(guess-radius, guess+radius+1)
++    votes = []
++    for seconds in (.0005, .0008, .001, .0012, .0016):
++        h = round(seconds*rate)
++        ahead = (cumulative[positions+h]-cumulative[positions])/h
++        prior = (cumulative[positions]-cumulative[positions-2*h])/(2*h)
++        noise = max(1e-12, .018*ahead.max())
++        ratios = (ahead+noise)/(prior+noise)
++        j = int(ratios.argmax())
++        if j in (0, len(positions)-1) or ratios[j] < 5 or ahead[j] < 1e-10:
++            continue
++        level = (ahead[j]-prior[j])/np.log(ratios[j])-noise
++        window = positions[j]+np.arange(-(h//2), h//2+1)
++        votes.append(int(window[np.argmin(cumulative[window]-level*window)]))
++    if votes:
++        winner = max(votes, key=votes.count)
++        if votes.count(winner) >= 4 and abs(winner-guess) <= round(.0001*rate):
++            return winner
++    return None
++
++
++def _quiet_match(src, dst, s, rate):
++    """Waveform similarity alone is not evidence that a note exists."""
++    radius = len(src)//2
++    if s is None:
++        event = _bright(dst, rate)
++        if not event:
++            return None
++        reverse = _transport(dst, src, event[0], rate)
++        if not reverse:
++            return None
++        s = radius+reverse[0]
++    original = _quiet_step(src, s, rate)
++    if original is None:
++        return None
++    forward = _transport(src, dst, original, rate)
++    if not forward or forward[1] < .80:
++        return None
++    actual = _quiet_step(dst, radius+forward[0], rate)
++    if actual is None:
++        return None
++    reverse = _transport(dst, src, actual, rate)
++    if not reverse or reverse[1] < .80 or abs(radius+reverse[0]-original) > 1:
++        return None
++    return original, actual-radius, forward[0], min(forward[1], reverse[1])
++
++
++def _consistent_lag(src, dst, s, lag, rate):
++    """Require the same unique lag across a transient and its changing tail."""
++    pre, reach = round(.00064*rate), round(.0115*rate)
++    centre = len(dst)//2
++    strong = 0
++    for seconds in (.00148, .0025, .00385, .00497, .00748, .0093, .01315):
++        size = round(seconds*rate)
++        position, score, other = _match(dst[centre-reach-pre:centre+reach+size],
++                                        src[s-pre:s+size], round(.00045*rate))
++        if (abs(position-reach-lag) > 1 or score < .65 or score < other+.15
++                or position in (0, 2*reach)):
++            return False
++        strong += score >= .80
++    return strong >= 3
++
++
++def _review_middle(quarters, i, period, rate):
++    """Use a bounded search centre when two nearby accent patterns alternate."""
++    votes = _phase_votes(quarters, i, period)
++    if len(votes) < 4:
++        return None
++    x, y = np.array(votes).T
++    centre = np.median(y)
++    # A short change of instrumentation can move the accent by about 1 ms.
++    # This centre cannot certify an onset. Require evidence on both sides.
++    keep = abs(y-centre) <= .00115*rate
++    if (keep.sum() < max(4, .70*len(votes)) or not np.any(x[keep] < 0)
++            or not np.any(x[keep] > 0)):
++        return None
++    return int(round(centre))
++
++
++def measure_review_grid(source, deck, quarters, controls, native_bpm, rate, *, recover_repeats=()):
++    """Audit each interior sixteenth, including displaced and single-deck hits.
++
++    An observed attack isn't permission to quantize it. Keep the two offsets
++    separate so that a native displacement cannot hide a new transfer error.
++    """
++    frames = np.asarray(controls)
++    middle = measure_eighths(source, deck, quarters, frames, native_bpm, rate)
++    radius = round(.035*rate)
++    step = rate*60/native_bpm/4
++    rows = {}
++    for i, mid in enumerate(middle):
++        middle_frame = mid.get("source_mid")
++        if middle_frame is None:
++            middle_frame = _review_middle(quarters, i, step*4, rate)
++        parts = (0, 1, 2, 3) if (i > 0 and quarters[i]["offset"] is None
++                                  and quarters[i]["method"] == "unobserved") else (1, 2, 3)
++        for part in parts:
++            slot = 4*i + part
++            k = int(frames[slot])
++            row = dict(slot=slot, target=k, offset=None, method="unknown_phase")
++            rows[slot] = row
++            if middle_frame is None:
++                continue
++            centre = round(middle_frame + (part-2)*step)
++            row.update(source_centre=centre, method="insufficient_context")
++            if min(centre, len(source)-centre, k, len(deck)-k) < radius:
++                continue
++            src = _change(source[centre-radius:centre+radius])
++            dst = _change(deck[k-radius:k+radius])
++            if not np.isfinite(src).all() or not np.isfinite(dst).all():
++                raise ValueError("Non-finite subdivision PCM")
++            row.update(method="unobserved")
++            s = _review_front(src, part, rate)
++            if part == 0 or s is None:
++                quiet = _quiet_match(src, dst, s, rate)
++                if quiet:
++                    original, offset, lag, correlation = quiet
++                    row.update(method="recovered_quarter" if not part else "observed",
++                               source_front=centre+original-radius, native_offset=original-radius,
++                               offset=offset, matched_offset=lag, correlation=round(correlation, 6),
++                               added_offset=offset-round((original-radius)*(int(frames[4*i+4])-int(frames[4*i]))/(4*step)),
++                               bidirectional=True)
++                continue
++            row.update(source_front=centre+s-radius, native_offset=s-radius,
++                       method="unconfirmed_transfer")
++            match = _transport(src, dst, s, rate)
++            if match is None:
++                continue
++            lag, correlation = match
++            row.update(matched_offset=lag, correlation=round(correlation, 6))
++            position = k+lag
++            if not radius <= position <= len(deck)-radius:
++                continue
++            # Confirm the physical change point in the stored deck, even
++            # when the source itself was a few milliseconds off the grid.
++            found = _review_front(_change(deck[position-radius:position+radius]), part, rate)
++            if ("source_mid" not in mid and correlation >= .90
++                    and _consistent_lag(src, dst, s, lag, rate)):
++                # In a layered hit the deck detector can pick a later edge.
++                # Seven consistent template lengths locate the source front.
++                offset = lag
++                row.update(consistent_lag=True)
++            elif found is None or abs(found-radius) > round(.00023*rate):
++                quiet = _quiet_match(src, dst, s, rate)
++                if not quiet or quiet[0] != s:
++                    continue
++                _, offset, lag, correlation = quiet
++                row.update(matched_offset=lag, correlation=round(correlation, 6), bidirectional=True)
++            else:
++                offset = int(lag+found-radius)
++            if row["correlation"] < .80:
++                row["consistent_lag"] = _consistent_lag(src, dst, s, lag, rate)
++            row.update(method="observed", offset=offset,
++                       added_offset=offset-round((s-radius)*(int(frames[4*i+4])-int(frames[4*i]))/(4*step)))
++    for slot in sorted(set(recover_repeats)):
++        if type(slot) is not int or slot not in rows or not slot % 4:
++            raise ValueError("Invalid repeat search slot")
++        row = rows[slot]
++        # A strongly displaced native accent needs independent confirmation
++        # before it can be selected in a straightened review.
++        if (row["method"] in ("observed", "unconfirmed_transfer")
++                and round(.007*rate) < abs(row["native_offset"]) <= round(.009*rate)
++                and row.get("correlation", 0) >= .9):
++            c, k = row["source_centre"], row["target"]
++            s, lag = radius+row["native_offset"], row["matched_offset"]
++            if _consistent_lag(_change(source[c-radius:c+radius]),
++                               _change(deck[k-radius:k+radius]), s, lag, rate):
++                # Use the same physical reference on both reads, even if a
++                # neighbouring level change becomes visible after the edit.
++                row.update(consistent_lag=True, method="observed", offset=lag)
++                i = slot//4
++                span = int(frames[4*i+4])-int(frames[4*i])
++                row["added_offset"] = lag-round(row["native_offset"]*span/(4*step))
++        recovered = _repeated_review_front(source, deck, rows, slot, rate)
++        if recovered:
++            i = slot//4
++            span = int(frames[4*i+4])-int(frames[4*i])
++            recovered["added_offset"] = recovered["offset"]-round(recovered["native_offset"]*span/(4*step))
++            rows[slot] = recovered
++    return rows
++
++
++def _repeated_review_front(source, deck, rows, slot, rate):
++    """Locate a masked attack using clear, independently measured repetitions.
++
++    Vote in the source at two time scales, then match the winning transient
++    in the deck at three lengths. Deck edits must not change the native vote.
++    Only direct observations from other bars can serve as references.
++    """
++    row = rows[slot]
++    if (not slot % 4 or row["slot"] != slot or row["offset"] is not None
++            or row["method"] not in ("unobserved", "unconfirmed_transfer")):
++        return None
++    centre, target = row["source_centre"], row["target"]
++    reach, pre, sep = (round(t*rate) for t in (.012, .0007, .00045))
++    radius = round(.035*rate)
++    src = _change(source[centre-radius:centre+radius])
++    dst = _change(deck[target-radius:target+radius])
++    if (len(src) != 2*radius or len(dst) != 2*radius or not np.isfinite(src).all()
++            or not np.isfinite(dst).all()):
++        raise ValueError("Invalid repeat search window")
++    refs = [t for d, t in rows.items() if d % 4 == slot % 4 and d//16 != slot//16
++            and t["method"] == "observed" and t.get("correlation", 0) >= .80
++            and t.get("source_front") is not None and not t.get("supporting_bars")]
++    if len(refs) < 3:
++        return None
++
++    def consensus(seconds):
++        size = round(seconds*rate)
++        votes = []
++        for ref in refs:
++            pos = ref["source_front"]
++            template = _change(source[pos-pre-1:pos+size])[1:]
++            if len(template) != size+pre:
++                continue
++            a, score, other = _match(src[radius-reach-pre:radius+reach+size], template, sep)
++            if abs(a-reach) > round(.007*rate) or score < .28 or score < other+.075:
++                continue
++            votes.append((a-reach, ref["slot"]//16))
++        if not votes:
++            return None
++        a, bars = np.array(votes).T
++        tol = max(2, round(.00022*rate))
++        keep = abs(a-np.median(a)) <= tol
++        if keep.sum() < .72*len(a) or len(set(bars[keep])) < 3:
++            return None
++        return int(round(np.median(a[keep]))), set(bars[keep])
++
++    for lengths in ((.008, .0111), (.0027, .00445)):
++        first = consensus(lengths[0])
++        if first is None:
++            continue
++        second = consensus(lengths[1])
++        if second is None:
++            continue
++        a, bars = first
++        u, others = second
++        count = len(bars & others)
++        if count < 3 or abs(a-u) > round(.00014*rate):
++            continue
++        native = int(round((a+u)/2))
++        scores = []
++        for size in (round(.004*rate), round(.011*rate), round(.015*rate)):
++            point = radius+native
++            pos, score, other = _match(dst[radius-reach-pre:radius+reach+size],
++                                       src[point-pre:point+size], sep)
++            if not scores:
++                actual = pos-reach
++            if pos in (0, 2*reach) or abs(pos-reach-actual) > 2 or score < .65 or score < other+.15:
++                break
++            scores.append(score)
++        if len(scores) == 3 and max(scores) >= .78:
++            return dict(row, method="repeat", source_front=centre+native,
++                        native_offset=native, offset=actual, matched_offset=pos-reach,
++                        correlation=round(min(scores), 6), supporting_bars=count)
++    return None
++
++
++def review_eighth_pairs(left, right):
++    """Audit the entire overlap, retaining singles and missing positions."""
++    slots = [s for s in left if s % 4 == 2]
++    if not slots or slots != list(range(2, 4*len(slots), 4)) or slots != [s for s in right if s % 4 == 2]:
++        raise ValueError("Incomplete eighth-note review")
++    pairs = []
++    for slot in slots:
++        x, y = left[slot], right[slot]
++        if (x["slot"] != slot or y["slot"] != slot
++                or x["target"]-left[2]["target"] != y["target"]-right[2]["target"]):
++            raise ValueError("Misaligned review controls")
++        a, b = x["offset"], y["offset"]
++        delta = a-b if a is not None and b is not None else None
++        pairs.append(dict(slot=slot, a=a, b=b, a_minus_b=delta))
++    return pairs
++
++
++def review_grid_offsets(rows, slots):
++    """Report each deck's outstanding offsets, even for an unpaired attack.
++
++    The result is a diagnostic. Check the evidence and select corrections
++    separately for each deck. Consult the rows for unmeasured positions.
++    """
++    offsets = {}
++    for slot in slots:
++        if type(slot) is not int or slot not in rows or rows[slot]["slot"] != slot:
++            raise ValueError("Missing or mismatched review control")
++        offset = rows[slot]["offset"]
++        if offset is not None and offset != 0:
++            offsets[slot] = offset
++    return offsets
++
++
++def align_review_grid(deck, rows, controls, selected, rate, lock_samples):
++    """Straighten explicitly reviewed hits, with a separate guard around each.
++
++    Slot numbers are quarter-beat control indices, local to the transition.
++    No automatic widening to the other deck, the rest of the bar or the song.
++    Never infer a new attack from a grid position or a hit on the other deck.
++    """
++    frames = np.asarray(controls)
++    if (frames.ndim != 1 or len(frames) < 5 or (len(frames)-1) % 4
++            or frames.dtype.kind not in "iu" or frames[0] < 0 or frames[-1] > len(deck)
++            or np.any(frames[1:] <= frames[:-1]) or rate < 16000
++            or deck.ndim != 2 or deck.shape[1] != 2 or not np.isfinite(deck).all()):
++        raise ValueError("Invalid review PCM or control map")
++    result = deck.copy()
++    edits = []
++    for slot in sorted(set(selected)):
++        if type(slot) is not int or not 0 < slot < len(frames)-1 or slot not in rows:
++            raise ValueError("Only reviewed controls may move")
++        row = rows[slot]
++        offset, k = row["offset"], int(frames[slot])
++        repeat = row["method"] == "repeat" and row.get("supporting_bars", 0) >= 3
++        if slot % 4:
++            verified = row["method"] == "observed" or repeat
++        else:
++            verified = row["method"] == "recovered_quarter" and row.get("bidirectional")
++        limit = .009 if (slot % 4 and row.get("consistent_lag") and row["correlation"] >= .9) else .007
++        if (row["slot"] != slot or row["target"] != k or not verified
++                or type(offset) is not int or abs(offset) > round(.012*rate)
++                or not (.65 <= row["correlation"] <= 1.)
++                or (row["correlation"] < .80 and not (row.get("consistent_lag") or repeat))
++                or abs(row["native_offset"]) > round(limit*rate)
++                or abs(offset-row["matched_offset"]) > round(.00023*rate)):
++            raise ValueError("A requested edit lacks a verified source and deck onset")
++        if offset == 0:
++            continue
++        # Half-open, disjoint cells. Keep over 80 ms around the quarter
++        # notes at ordinary dance tempos, including adjacent solo hits.
++        left, right = int(frames[slot-1]), int(frames[slot+1])
++        extent = min((k-left)//2, (right-k)//2, round(rate*(.033 if slot % 2 else .057)))
++        guard = round(.007*rate)
++        if extent-abs(offset) < 3*guard:
++            raise ValueError("Insufficient independent space for a review edit")
++        lo, hi = k-extent, k+extent
++        pcm, joins = lock_samples(deck[lo:hi].copy(), rate, [(extent+offset, extent)],
++                                  maximum_shift_seconds=.012)
++        if (pcm.shape != deck[lo:hi].shape or not np.isfinite(pcm).all()
++                or np.max(np.abs(pcm)) >= 1
++                or not np.array_equal(pcm[extent-guard:extent+guard], deck[k+offset-guard:k+offset+guard])
++                or not np.array_equal(pcm[:guard], deck[lo:lo+guard])
++                or not np.array_equal(pcm[-guard:], deck[hi-guard:hi])):
++            raise ValueError("Review edit changed protected audio")
++        result[lo:hi] = pcm
++        edits.append(dict(slot=slot, start=lo, end=hi, joins_relative_to_start=joins))
++    return result, edits
+diff --git a/superdj/sync.py b/superdj/sync.py
+--- a/superdj/sync.py
++++ b/superdj/sync.py
+@@ -68,0 +69,36 @@
++def isolated_peak(file, centre_frame, sample_rate):
++    """One shared PCM measurement for the isolated attack route, before and after DSP."""
++    radius = round(.035 * sample_rate)
++    first = max(0, centre_frame - radius)
++    last = min(file.frames, centre_frame + radius + 1)
++    if first >= last:
++        return None, False
++    file.seek(first)
++    audio = file.read(last - first, dtype="float32", always_2d=True)
++    envelope = uniform_filter1d(np.max(np.abs(audio), axis=1),
++                                max(1, round(.0005 * sample_rate)))
++    index = int(np.argmax(envelope))
++    maximum = float(envelope[index])
++    outer = envelope[np.abs(np.arange(len(envelope)) - index) > round(.010 * sample_rate)]
++    isolated = bool(len(outer) and maximum > 1e-5 and
++                    maximum > 4 * float(np.mean(envelope)) and
++                    maximum > 3 * float(np.max(outer)))
++    return first + index, isolated
++
++
++def isolated_source_targets(source, warp, role, sample_rate):
++    """Yield the exact immutable target, or None when there is no isolated peak."""
++    if source.samplerate != sample_rate:
++        raise ValueError("Isolated PCM timing sample rate mismatch")
++    sources = [a["source_frame"] for a in warp["anchors"]]
++    intended = [a.get("intended_output_frame", a["output_frame"]) for a in warp["anchors"]]
++    output_start = warp.get("timing_audit_pcm_start_frame", 0)
++    for i, point in enumerate(warp["input_output_beat_mapping"][role][1:-1], 1):
++        centre = round((point["source_seconds"] - warp["trim_start_seconds"]) * sample_rate)
++        source_frame, good = isolated_peak(source, centre, sample_rate)
++        target = None
++        if good and sources[0] <= source_frame <= sources[-1]:
++            target = project_source_frame(source_frame, sources, intended) - output_start
++        yield i, point, source_frame, target
++
++
+@@ -77,3 +112,0 @@
+-    anchors = warp["anchors"]
+-    sources = [a["source_frame"] for a in anchors]
+-    intended = [a.get("intended_output_frame", a["output_frame"]) for a in anchors]
+@@ -85,18 +117,0 @@
+-        def peak(file, centre_frame):
+-            radius = round(.035 * sample_rate)
+-            first = max(0, centre_frame - radius)
+-            last = min(file.frames, centre_frame + radius + 1)
+-            if first >= last:
+-                return None, False
+-            file.seek(first)
+-            audio = file.read(last - first, dtype="float32", always_2d=True)
+-            envelope = uniform_filter1d(np.max(np.abs(audio), axis=1),
+-                                        max(1, round(.0005 * sample_rate)))
+-            index = int(np.argmax(envelope))
+-            maximum = float(envelope[index])
+-            outer = envelope[np.abs(np.arange(len(envelope)) - index) > round(.010 * sample_rate)]
+-            isolated = bool(len(outer) and maximum > 1e-5 and
+-                            maximum > 4 * float(np.mean(envelope)) and
+-                            maximum > 3 * float(np.max(outer)))
+-            return first + index, isolated
+-
+@@ -104,7 +119,4 @@
+-            mapping = warp["input_output_beat_mapping"][role]
+-            for i, point in enumerate(mapping[1:-1], 1):
+-                centre = round((point["source_seconds"] - warp["trim_start_seconds"]) * sample_rate)
+-                source_frame, good_source = peak(source, centre)
+-                if good_source and sources[0] <= source_frame <= sources[-1]:
+-                    expected_frame = project_source_frame(source_frame, sources, intended) - output_start
+-                    actual_frame, good_output = peak(rendered, round(expected_frame))
++            targets = isolated_source_targets(source, warp, role, sample_rate)
++            for i, point, source_frame, expected_frame in targets:
++                if expected_frame is not None:
++                    actual_frame, good_output = isolated_peak(rendered, round(expected_frame), sample_rate)
+diff --git a/tests/test_local_rhythm_coverage.py b/tests/test_local_rhythm_coverage.py
+--- a/tests/test_local_rhythm_coverage.py
++++ b/tests/test_local_rhythm_coverage.py
+@@ -26,0 +27,39 @@
++
++
++@pytest.mark.parametrize('missing', [range(1,31), range(36,70), range(78,128)])
++def test_before_mix_and_final_gate_use_identical_measurements(missing):
++    from superdj.transition_quality import preflight_decks
++    known = set(range(1,128)) - set(missing)
++    values = fixture(head=known, tail=known)
++    clips,edge,pcm,sr,phase = values
++    untouched = deepcopy((clips,edge))
++    assert preflight_decks(clips,edge) is None
++    with pytest.raises(TransitionFailure) as caught:
++        preflight_decks(clips,edge,signals=(pcm,pcm),sample_rate=sr,
++                        style='zhilin',beat_phase=phase)
++    ev = caught.value.evidence
++    assert ev['local_rhythm_coverage'] == audit(values)
++    assert ev['combined_wave_checked'] is False and ev['timing_gate_relaxed'] is False
++    assert (clips,edge) == untouched
++
++
++def test_before_mix_global_failure_never_needs_percussion_or_energy():
++    from superdj.transition_quality import preflight_decks
++    clips,edge,*_ = fixture(head={3,11,25})
++    with pytest.raises(TransitionFailure) as caught:
++        preflight_decks(clips,edge)
++    assert caught.value.evidence['failed_track'] == 'b'
++    assert caught.value.evidence['failed_roles'] == ['head']
++    assert 'energy' not in caught.value.evidence
++    assert 'local_rhythm_coverage' not in caught.value.evidence
++    with pytest.raises(ValueError,match='declared decks'):
++        preflight_decks(clips[::-1],edge)
++
++
++def test_route_screen_does_not_authorize_a_failed_actual_wave():
++    from superdj.transition_quality import preflight_routing
++    clips,edge,pcm,sr,phase = fixture()
++    preflight_routing(pcm,pcm,sr,clips[0]['warp'],clips[1]['warp'],edge,
++                      style='zhilin',beat_phase=phase)
++    with pytest.raises(TransitionFailure,match='sustained energy loss'):
++        verify_overlap(pcm,pcm,pcm*0,sr,clips,edge,style='zhilin',beat_phase=phase)
+diff --git a/tests/test_native_onset_grid.py b/tests/test_native_onset_grid.py
+--- a/tests/test_native_onset_grid.py
++++ b/tests/test_native_onset_grid.py
+@@ -172 +172,2 @@
+-def test_constant_source_requires_independent_meter_and_variable_not_invented():
++@pytest.mark.parametrize('meter',[3,4])
++def test_constant_source_requires_independent_meter_and_variable_not_invented(meter):
+@@ -174 +175 @@
+-    # structural tonal changes on 16-beat boundaries. No music/renderer used.
++    # structural changes every four bars. No music/renderer used.
+@@ -180 +181 @@
+-        body=at+round(.10*sr);q=np.arange(round(.34*sr))/sr;f=(150,225,330,440)[(i//16)%4]
++        body=at+round(.10*sr);q=np.arange(round(.34*sr))/sr;f=(150,225,330,440)[(i//(4*meter))%4]
+@@ -182,2 +183,2 @@
+-    old=[start+i*period+.020 for i in range(n)];downs=old[::4]
+-    result=grid.review_source(a,sr,old,downs,120.,source_sha256='x'*64)
++    old=[start+i*period+.020 for i in range(n)];downs=old[::meter]
++    result=grid.review_source(a,sr,old,downs,120.,source_sha256='x'*64,beats_per_bar=meter)
+@@ -184,0 +186,12 @@
++    assert result['downbeat_indices']==list(range(0,n+1,meter))
++    assert result['meter_evidence'][f'phase_mod{meter}']==0
++    info={'status':'model_predicted','human_reviewed':False,'metrical_decode':{'accepted':True,'meter':meter}}
++    b,d,g,diag,saved=grid.apply_model_review(result,old,downs,info,{'confidence':.9})
++    assert saved['auto_applied'] and diag['meter']==meter and d==b[::meter]
++    rec={'beats':b,'downbeats':d,'grid_status':'model_predicted','grid':{**g,**diag},
++        'provenance':{'source_sha256':'x'*64},'native_onset_grid':saved}
++    assert grid.confirmed_record(rec)
++    rec['grid']['meter']=7-meter
++    assert not grid.confirmed_record(rec)
++    incompatible={**info,'metrical_decode':{'accepted':True,'meter':7-meter}}
++    assert not grid.apply_model_review(result,old,downs,incompatible,{'confidence':.9})[-1]['auto_applied']
+diff --git a/tests/test_no_automatic_attack_splices.py b/tests/test_no_automatic_attack_splices.py
+--- a/tests/test_no_automatic_attack_splices.py
++++ b/tests/test_no_automatic_attack_splices.py
+@@ -38 +38 @@
+-    with pytest.raises(TransitionFailure,match='another compatible window'):
++    with pytest.raises(TransitionFailure,match='another compatible window') as failure:
+@@ -40,0 +41,3 @@
++    assert failure.value.evidence['stretch_not_started'] is True
++    assert failure.value.evidence['timing_gate_relaxed'] is False
++    assert failure.value.evidence['source_timing_evidence']['reason'] == 'source_attack_controls_unapplied'
+diff --git a/tests/test_pulse_anchors.py b/tests/test_pulse_anchors.py
+--- a/tests/test_pulse_anchors.py
++++ b/tests/test_pulse_anchors.py
+@@ -49,0 +50 @@
++
+diff --git a/tests/test_pulse_bar_clock.py b/tests/test_pulse_bar_clock.py
+--- a/tests/test_pulse_bar_clock.py
++++ b/tests/test_pulse_bar_clock.py
+@@ -176,0 +177 @@
++
+diff --git a/tests/test_pulse_bass.py b/tests/test_pulse_bass.py
+--- a/tests/test_pulse_bass.py
++++ b/tests/test_pulse_bass.py
+@@ -74,0 +75 @@
++
+diff --git a/tests/test_pulse_clock.py b/tests/test_pulse_clock.py
+--- a/tests/test_pulse_clock.py
++++ b/tests/test_pulse_clock.py
+@@ -116,0 +117 @@
++
+diff --git a/tests/test_pulse_cycle.py b/tests/test_pulse_cycle.py
+--- a/tests/test_pulse_cycle.py
++++ b/tests/test_pulse_cycle.py
+@@ -56,0 +57 @@
++
+diff --git a/tests/test_pulse_flanks.py b/tests/test_pulse_flanks.py
+--- a/tests/test_pulse_flanks.py
++++ b/tests/test_pulse_flanks.py
+@@ -66,0 +67 @@
++
+diff --git a/tests/test_pulse_holdout.py b/tests/test_pulse_holdout.py
+--- a/tests/test_pulse_holdout.py
++++ b/tests/test_pulse_holdout.py
+@@ -40,0 +41 @@
++
+diff --git a/tests/test_pulse_instruments.py b/tests/test_pulse_instruments.py
+--- a/tests/test_pulse_instruments.py
++++ b/tests/test_pulse_instruments.py
+@@ -92,0 +93 @@
++
+diff --git a/tests/test_pulse_isolated.py b/tests/test_pulse_isolated.py
+--- a/tests/test_pulse_isolated.py
++++ b/tests/test_pulse_isolated.py
+@@ -10 +10 @@
+-from superdj.pulse_isolated import transient_drift
++from superdj.sync import transient_drift
+diff --git a/tests/test_pulse_lead.py b/tests/test_pulse_lead.py
+--- a/tests/test_pulse_lead.py
++++ b/tests/test_pulse_lead.py
+@@ -67,0 +68 @@
++
+diff --git a/tests/test_pulse_lock.py b/tests/test_pulse_lock.py
+--- a/tests/test_pulse_lock.py
++++ b/tests/test_pulse_lock.py
+@@ -89,0 +90 @@
++
+diff --git a/tests/test_pulse_map.py b/tests/test_pulse_map.py
+--- a/tests/test_pulse_map.py
++++ b/tests/test_pulse_map.py
+@@ -128,0 +129 @@
++
+diff --git a/tests/test_pulse_meter.py b/tests/test_pulse_meter.py
+--- a/tests/test_pulse_meter.py
++++ b/tests/test_pulse_meter.py
+@@ -34,0 +35 @@
++
+diff --git a/tests/test_pulse_overlap.py b/tests/test_pulse_overlap.py
+--- a/tests/test_pulse_overlap.py
++++ b/tests/test_pulse_overlap.py
+@@ -103,0 +104 @@
++
+diff --git a/tests/test_pulse_preflight.py b/tests/test_pulse_preflight.py
+--- a/tests/test_pulse_preflight.py
++++ b/tests/test_pulse_preflight.py
+@@ -252,0 +253 @@
++
+diff --git a/tests/test_pulse_ramp.py b/tests/test_pulse_ramp.py
+--- a/tests/test_pulse_ramp.py
++++ b/tests/test_pulse_ramp.py
+@@ -119,0 +120 @@
++
+diff --git a/tests/test_pulse_reclock.py b/tests/test_pulse_reclock.py
+--- a/tests/test_pulse_reclock.py
++++ b/tests/test_pulse_reclock.py
+@@ -53,0 +54 @@
++
+diff --git a/tests/test_pulse_resonance.py b/tests/test_pulse_resonance.py
+--- a/tests/test_pulse_resonance.py
++++ b/tests/test_pulse_resonance.py
+@@ -79,0 +80 @@
++
+diff --git a/tests/test_pulse_stability.py b/tests/test_pulse_stability.py
+--- a/tests/test_pulse_stability.py
++++ b/tests/test_pulse_stability.py
+@@ -88,0 +89 @@
++
+diff --git a/tests/test_pulse_sweeps.py b/tests/test_pulse_sweeps.py
+--- a/tests/test_pulse_sweeps.py
++++ b/tests/test_pulse_sweeps.py
+@@ -97,0 +98 @@
++
+diff --git a/tests/test_pulse_transfer.py b/tests/test_pulse_transfer.py
+--- a/tests/test_pulse_transfer.py
++++ b/tests/test_pulse_transfer.py
+@@ -83,0 +84 @@
++
+diff --git a/tests/test_review_landmarks.py b/tests/test_review_landmarks.py
+--- a/tests/test_review_landmarks.py
++++ b/tests/test_review_landmarks.py
+@@ -99,0 +100 @@
++
+diff --git a/tests/test_review_source_pulses.py b/tests/test_review_source_pulses.py
+--- a/tests/test_review_source_pulses.py
++++ b/tests/test_review_source_pulses.py
+@@ -116,0 +117 @@
++
+diff --git a/tests/test_subdivision_timing.py b/tests/test_subdivision_timing.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_subdivision_timing.py
+@@ -0,0 +1,270 @@
++"""Synthetic stereo sources with known, deliberately displaced offbeats."""
++import unittest
++
++import numpy as np
++
++from superdj.sample_locked_deck import locate_preserved_attack, lock_attack_samples
++from superdj.subdivision_timing import align_eighths, measure_eighths, paired_eighths
++from superdj.subdivision_timing import _consistent_lag, align_review_grid, measure_review_grid, review_eighth_pairs
++from superdj.subdivision_timing import review_grid_offsets
++
++
++def fixture(rate, reverse=False, swing=0, layer=False):
++    rng = np.random.default_rng(945)
++    n = 12
++    phase = np.arange(n*4+1)/4
++    bend = (-1 if reverse else 1)*.003
++    controls = np.rint(rate*(.1 + .48*phase + bend*phase**2)).astype(int)
++    quarters = [dict(index=i, target=int(t), offset=0, source_front=round(rate*(.1+.5*i)),
++                     method="bright") for i, t in enumerate(controls[:-1:4])]
++    src = np.zeros((rate*7, 2), dtype=np.float32)
++    dst = np.zeros_like(src)
++    offsets = [-169, 438, -110, -13, 96, 64, 0, 7, 130, -26, 4, -90]
++    for i, (q, target) in enumerate(zip(quarters, controls[2::4])):
++        a = q["source_front"] + rate//4 + swing
++        b = target + offsets[i]
++        for track, t in [(src, q["source_front"]), (dst, q["target"])]:
++            track[t:t+24, :] = .12
++        noise = rng.choice([-.06, .06], size=round(.018*rate))
++        if layer:
++            noise[round(.003*rate):round(.0064*rate)] = 0
++            noise[round(.0064*rate):] *= 5
++        stereo = np.column_stack((noise, -noise))
++        src[a:a+len(noise)] = stereo
++        dst[b:b+len(noise)] = stereo
++    return src, dst, quarters, controls, offsets
++
++
++class SubdivisionTests(unittest.TestCase):
++    def test_large_native_displacement_needs_explicit_review_and_stable_lag(self):
++        src, dst, q, frames, off = fixture(44100, swing=-383)
++        default = measure_review_grid(src, dst, q, frames, 120, 44100)
++        with self.assertRaises(ValueError):
++            align_review_grid(dst, default, frames, [2], 44100, lock_attack_samples)
++        rows = measure_review_grid(src, dst, q, frames, 120, 44100, recover_repeats=[2])
++        self.assertTrue(rows[2]["consistent_lag"])
++        self.assertEqual(rows[2]["offset"], off[0])
++        result, _ = align_review_grid(dst, rows, frames, [2], 44100, lock_attack_samples)
++        post = measure_review_grid(src, result, q, frames, 120, 44100, recover_repeats=[2])
++        self.assertEqual(post[2]["offset"], 0)
++        self.assertEqual(rows[2]["source_front"], post[2]["source_front"])
++        self.assertEqual(post[6], default[6])
++        with self.assertRaises(ValueError):
++            measure_review_grid(src, dst, q, frames, 120, 44100, recover_repeats=[4])
++
++    def test_solo_offset_is_visible_without_an_opposite_attack(self):
++        src, dst, q, frames, _ = fixture(44100)
++        a = measure_review_grid(src, dst, q, frames, 120, 44100)
++        b = measure_review_grid(src*0, dst*0, q, frames, 120, 44100)
++        self.assertIsNone(review_eighth_pairs(a, b)[2]["a_minus_b"])
++        self.assertEqual(review_grid_offsets(a, [10, 26, 46]), {10: -110})
++        self.assertFalse(review_grid_offsets(b, [10]))
++        with self.assertRaises(ValueError):
++            review_grid_offsets(a, [50])
++        y, _ = align_review_grid(dst, a, frames, [10], 44100, lock_attack_samples)
++        checked = measure_review_grid(src, y, q, frames, 120, 44100)
++        self.assertEqual(checked[10]["offset"], 0)
++        self.assertEqual(checked[14]["offset"], a[14]["offset"])
++
++    def test_accent_change_can_bound_a_search_but_cannot_supply_a_hit(self):
++        src, dst, q, frames, off = fixture(44100)
++        for row in q[6:]:
++            row["source_front"] += 46
++        self.assertEqual(measure_eighths(src, dst, q, frames, 120, 44100)[5]["method"], "unknown_phase")
++        observed = measure_review_grid(src, dst, q, frames, 120, 44100)
++        self.assertEqual(observed[22]["offset"], off[5])
++        self.assertIsNone(observed[46]["offset"])
++        self.assertIsNone(measure_review_grid(src, dst*0, q, frames, 120, 44100)[22]["offset"])
++        for row in q[6:]:
++            row["competing_offset"] = 46
++        self.assertIsNone(measure_review_grid(src, dst, q, frames, 120, 44100)[22]["offset"])
++
++    def test_recover_masked_repeat_requires_other_bars_and_a_real_transfer(self):
++        rng = np.random.default_rng(815)
++        rate = 44100
++        frames = np.rint(rate*(.1 + np.arange(81)/8)).astype(int)
++        q = [dict(index=i, target=int(k), source_front=int(k), offset=0, method="bright")
++             for i, k in enumerate(frames[:-1:4])]
++        src = np.zeros((frames[-1]+rate, 2), np.float32)
++        dst = np.zeros_like(src)
++        pulse = rng.normal(0, .057, (860, 2))
++        slot = 38
++        t = frames[slot]
++        for x in frames[2::4]:
++            src[x+11:x+871] = pulse
++            dst[x+174:x+1034] = pulse
++        bed = rng.normal(0, .09, (4000, 2))
++        src[t-2000:t+2000] += bed
++        dst[t-1837:t+2163] += bed
++
++        def audit(audio):
++            return measure_review_grid(src, audio, q, frames, 120, rate, recover_repeats=[slot])
++
++        self.assertIsNone(measure_review_grid(src, dst, q, frames, 120, rate)[slot]["offset"])
++        a = audit(dst)
++        self.assertEqual(a[slot]["offset"], 174)
++        self.assertGreaterEqual(a[slot]["supporting_bars"], 3)
++        y, _ = align_review_grid(dst, a, frames, [slot], rate, lock_attack_samples)
++        self.assertEqual(audit(y)[slot]["offset"], 0)
++        y[t-2000:t+2000] = 0
++        self.assertIsNone(audit(y)[slot]["offset"])
++        src[frames[12*4]:] = 0
++        self.assertIsNone(audit(dst)[slot]["offset"])
++
++    def test_competing_attack_cannot_certify_a_weak_match(self):
++        rng = np.random.default_rng(16)
++        for rate in (44100, 48000):
++            source = np.zeros((3400, 2))
++            deck = np.zeros_like(source)
++            mid = len(deck)//2
++            pulse = rng.normal(0, .03, (640, 2))
++            source[mid:mid+len(pulse)] = pulse
++            deck[mid-380:mid-380+len(pulse)] = pulse
++            self.assertTrue(_consistent_lag(source, deck, mid, -380, rate))
++            self.assertFalse(_consistent_lag(source, deck, mid, -370, rate))
++            # A second identical front makes the short templates ambiguous
++            # even if a longer template could distinguish the tails.
++            deck[mid+330:mid+330+140] = pulse[:140]
++            self.assertFalse(_consistent_lag(source, deck, mid, -380, rate))
++
++    def test_native_displacement_does_not_hide_added_error(self):
++        for rate in (44100, 48000):
++            for reverse in (False, True):
++                src, dst, q, frames, off = fixture(rate, reverse, swing=-170)
++                rows = measure_review_grid(src, dst, q, frames, 120, rate)
++                self.assertEqual(rows[10]["native_offset"], -170)
++                self.assertEqual(rows[10]["offset"], off[2])
++                self.assertGreater(rows[10]["added_offset"], 0)
++                frozen, edits = align_review_grid(dst, rows, frames, [], rate, lock_attack_samples)
++                self.assertTrue(np.array_equal(frozen, dst))
++                self.assertFalse(edits)
++                out, edits = align_review_grid(dst, rows, frames, [10], rate, lock_attack_samples)
++                checked = measure_review_grid(src, out, q, frames, 120, rate)
++                self.assertEqual(checked[10]["offset"], 0)
++                self.assertTrue(np.array_equal(out[:edits[0]["start"]], dst[:edits[0]["start"]]))
++                self.assertTrue(np.array_equal(out[edits[0]["end"]:], dst[edits[0]["end"]:]))
++                self.assertEqual(checked[14]["offset"], off[3])
++                pairs = review_eighth_pairs(rows, checked)
++                self.assertEqual(len(pairs), len(q))
++                self.assertEqual(pairs[2]["a_minus_b"], off[2])
++                self.assertIsNone(pairs[-1]["a_minus_b"])
++
++    def test_sixteenths_on_both_sides_of_the_same_eighth(self):
++        rate = 44100
++        src, dst, q, frames, _ = fixture(rate)
++        rng = np.random.default_rng(42)
++        for slot, lag in [(9, 422), (11, -338)]:
++            p = rng.choice([-.12, .12], size=(680, 2))
++            start = round(q[2]["source_front"]+(slot-8)*rate/8)+160
++            src[start:start+len(p)] = p
++            dst[frames[slot]+lag:frames[slot]+lag+len(p)] = p
++        rows = measure_review_grid(src, dst, q, frames, 120, rate)
++        y, edits = align_review_grid(dst, rows, frames, [9, 10, 11], rate, lock_attack_samples)
++        self.assertEqual(len(edits), 3)
++        for first, second in zip(edits, edits[1:]):
++            self.assertLessEqual(first["end"], second["start"])
++        checked = measure_review_grid(src, y, q, frames, 120, rate)
++        self.assertEqual([checked[k]["offset"] for k in (9, 10, 11)], [0, 0, 0])
++        for t in (frames[8], frames[12]):
++            self.assertTrue(np.array_equal(y[t-3500:t+3500], dst[t-3500:t+3500]))
++
++    def test_singles_unknowns_and_protected_quarters(self):
++        src, dst, q, frames, _ = fixture(44100)
++        a = measure_review_grid(src, dst, q, frames, 120, 44100)
++        silent = measure_review_grid(src*0, dst*0, q, frames, 120, 44100)
++        pairs = review_eighth_pairs(a, silent)
++        self.assertTrue(all(row["a_minus_b"] is None for row in pairs))
++        for rows, slot in ((a, 4), (silent, 6), (a, 46)):
++            with self.assertRaises(ValueError):
++                align_review_grid(dst, rows, frames, [slot], 44100, lock_attack_samples)
++        with self.assertRaises(ValueError):
++            review_eighth_pairs(a, {s: t for s, t in silent.items() if s != 2})
++
++    def test_quiet_quarter_requires_two_way_evidence(self):
++        src, dst, q, frames, _ = fixture(44100)
++        for i in [3, 5]:
++            t, u = q[i]["source_front"], int(frames[4*i])
++            q[i].update(method="unobserved", source_front=None, offset=None)
++            src[t:t+24] = 0
++            dst[u:u+24] = 0
++            if i == 3:
++                wave = np.random.default_rng(12).choice([-.013, .013], size=(650, 2))
++                src[t-79:t-79+len(wave)] = wave
++                dst[u+76:u+76+len(wave)] = wave
++        rows = measure_review_grid(src, dst, q, frames, 120, 44100)
++        self.assertEqual(rows[12]["offset"], 76)
++        self.assertTrue(rows[12]["bidirectional"])
++        self.assertIsNone(rows[20]["offset"])
++        y, _ = align_review_grid(dst, rows, frames, [12], 44100, lock_attack_samples)
++        post = measure_review_grid(src, y, q, frames, 120, 44100)
++        self.assertEqual(post[12]["offset"], 0)
++        self.assertIsNone(post[20]["offset"])
++
++    def test_both_ramps_stereo_and_leading_layer(self):
++        for rate in (44100, 48000):
++            for reverse in (True, False):
++                for layer in (False, True):
++                    src, dst, q, frames, offsets = fixture(rate, reverse, layer=layer)
++                    original = dst.copy()
++                    rows = measure_eighths(src, dst, q, frames, 120, rate)
++                    self.assertEqual([r["offset"] for r in rows[:-1]], offsets[:-1])
++                    # The end of the clip is a boundary without a measured
++                    # quarter to the right. Do not extrapolate evidence.
++                    self.assertEqual(rows[-1]["method"], "unknown_phase")
++                    self.assertIsNone(rows[-1]["offset"])
++                    self.assertNotEqual(frames[2], round((frames[0]+frames[4])/2))
++                    result, edits = align_eighths(dst, rows, frames, rate, lock_attack_samples)
++                    self.assertEqual(len(edits), sum(bool(s) for s in offsets[:-1]))
++                    self.assertTrue(np.array_equal(result[frames[-5]:], dst[frames[-5]:]))
++                    self.assertTrue(np.array_equal(original, dst))
++                    for row in rows[:-1]:
++                        target = row["target"]
++                        start = target + row["offset"]
++                        reference = dst[start-350:start+350]
++                        self.assertEqual(locate_preserved_attack(result, reference, target, 500), target)
++                    for j, k in enumerate(frames):
++                        if j % 4 != 2:
++                            self.assertTrue(np.array_equal(result[k-500:k+500], dst[k-500:k+500]))
++                    checked = measure_eighths(src, result, q, frames, 120, rate)
++                    self.assertTrue(all(r["offset"] == 0 for r in checked[:-1]))
++                    self.assertIsNone(checked[-1]["offset"])
++
++    def test_swing_missing_and_unpaired_do_not_move(self):
++        src, dst, q, frames, _ = fixture(44100, swing=240)
++        swing = measure_eighths(src, dst, q, frames, 120, 44100)
++        self.assertTrue(all(r["method"] == "native_displacement" for r in swing[:-1]))
++        self.assertIsNone(swing[-1]["offset"])
++        src, _, _, _, _ = fixture(44100)
++        rows = measure_eighths(src, dst, q, frames, 120, 44100)
++        empty = measure_eighths(src*0, dst, q, frames, 120, 44100)
++        for other in (swing, empty):
++            left, right = paired_eighths(rows, other)
++            for table in (left, right):
++                y, edits = align_eighths(dst, table, frames, 44100, lock_attack_samples)
++                self.assertEqual(edits, [])
++                self.assertTrue(np.array_equal(y, dst))
++        self.assertEqual(rows[0]["offset"], -169)
++
++    def test_alternating_phase_and_inadequate_evidence(self):
++        src, dst, q, frames, offsets = fixture(44100)
++        for row in q[1::2]:
++            row["source_front"] -= 265
++        rows = measure_eighths(src, dst, q, frames, 120, 44100)
++        self.assertEqual(rows[4]["offset"], offsets[4])
++        for row in q:
++            row["competing_offset"] = 20
++        rows = measure_eighths(src, dst, q, frames, 120, 44100)
++        self.assertTrue(all(r["offset"] is None for r in rows))
++
++    def test_corrupt_clocks_transfer_and_audio_fail_closed(self):
++        src, dst, q, frames, _ = fixture(44100)
++        rows = measure_eighths(src, dst, q, frames, 120, 44100)
++        with self.assertRaises(ValueError):
++            measure_eighths(src, dst, q, frames+1, 120, 44100)
++        with self.assertRaises(ValueError):
++            paired_eighths(rows, [*rows[:-1], dict(rows[-1], target=2)])
++        with self.assertRaises(ValueError):
++            align_eighths(dst, rows, frames, 44100, lambda x, *a, **k: (x, []))
++        dst[frames[2]] = np.nan
++        with self.assertRaises(ValueError):
++            measure_eighths(src, dst, q, frames, 120, 44100)
+diff --git a/tools/review_source_pulses.py b/tools/review_source_pulses.py
+--- a/tools/review_source_pulses.py
++++ b/tools/review_source_pulses.py
+@@ -649,0 +650 @@
++

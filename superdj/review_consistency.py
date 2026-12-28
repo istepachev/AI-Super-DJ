@@ -24,8 +24,10 @@ def _first_pair(raw, isolated, late, rate):
         return max(pairs, key=lambda p: min(p[0]["strength"], p[1]["strength"]))
 
 
-def keep_leading_hits(source, drums, raw, isolated, events, rate, *, drum_start=0):
+def keep_leading_hits(source, drums, raw, isolated, events, rate, *, drum_start=0, beats_per_bar=4):
     """A repeated later peak cannot displace a consistent direct leading edge."""
+    if beats_per_bar not in (3, 4) or not isinstance(beats_per_bar, (int, np.integer)):
+        raise ValueError("Expected 3 or 4 quarters per bar")
     if not len(raw) == len(isolated) == len(events):
         raise ValueError("Mismatched analysis lengths")
     result = deepcopy(events)
@@ -52,8 +54,8 @@ def keep_leading_hits(source, drums, raw, isolated, events, rate, *, drum_start=
             spans[t] = (current["offset"] - x["offset"], x, y, checks)
     for t, (gap, x, y, checks) in spans.items():
         peers = [j for j, v in spans.items()
-                 if j//16 != t//16 and abs(gap-v[0]) < .0006*rate]
-        if len(peers) < 8 or len({j//16 for j in peers}) < 3:
+                 if j//(4 * beats_per_bar) != t//(4 * beats_per_bar) and abs(gap-v[0]) < .0006*rate]
+        if len(peers) < 8 or len({j//(4 * beats_per_bar) for j in peers}) < 3:
             continue
         row = result[t]
         event = dict(method="leading_repeat", offset=x["offset"], matches=checks,
@@ -62,14 +64,14 @@ def keep_leading_hits(source, drums, raw, isolated, events, rate, *, drum_start=
     return result
 
 
-def _vote(matches, rate):
+def _vote(matches, rate, *, beats_per_bar=4):
     """Select a cross-bar consensus without using distance to the grid."""
     candidates = []
     for band in sorted({m["band"] for m in matches}):
         group = [m for m in matches if m["band"] == band]
         for item in group:
             near = [m for m in group if abs(m["shift"]-item["shift"]) <= .00022*rate]
-            bars = {m["slot"]//16 for m in near}
+            bars = {m["slot"]//(4 * beats_per_bar) for m in near}
             if len(bars) < 3:
                 continue
             other = [m for m in matches if m["band"] != band
@@ -78,7 +80,7 @@ def _vote(matches, rate):
             if len(near) >= 8 and np.median([m["score"] for m in near]) >= .50:
                 quality = len(bars) + .1*len(near)
             elif (len(near) >= 3 and min(m["score"] for m in near) >= .58
-                  and len({m["slot"]//16 for m in other}) >= 2):
+                  and len({m["slot"]//(4 * beats_per_bar) for m in other}) >= 2):
                 quality = len(bars)
             else:
                 continue
@@ -95,13 +97,15 @@ def _vote(matches, rate):
                 peers=group)
 
 
-def check_clipped_start(source, drums, events, rate):
+def check_clipped_start(source, drums, events, rate, *, beats_per_bar=4):
     """Check an entrance cropped at sample zero without inventing a pre-roll.
 
     Search on two window lengths, in both the WAV and drum estimate.
     Only other bars can establish that a clipped sound belongs to a
     repeated percussion family. Negative estimates remain censored.
     """
+    if beats_per_bar not in (3, 4) or not isinstance(beats_per_bar, (int, np.integer)):
+        raise ValueError("Expected 3 or 4 quarters per bar")
     if not events or events[0]["guide"] != 0 or events[0].get("event"):
         return None
     reach, length = round(.038*rate), round(.030*rate)
@@ -136,19 +140,21 @@ def check_clipped_start(source, drums, events, rate):
                 k = int(np.argmin(abs(lags-np.median(lags))))
                 matches.append(dict(slot=t, band=low, shift=-int(lags[k]),
                                     score=float(min(values[:,1]))))
-    event = _vote(matches,rate)
+    event = _vote(matches,rate, beats_per_bar=beats_per_bar)
     if event and -.00025*rate <= event["offset"] <= .008*rate:
         return event
     return None
 
 
-def stabilize_hits(source, drums, raw, isolated, events, rate, *, drum_start=0):
+def stabilize_hits(source, drums, raw, isolated, events, rate, *, drum_start=0, beats_per_bar=4):
     """Keep a present edge distinct from an inaccessible pre-trim position."""
+    if beats_per_bar not in (3, 4) or not isinstance(beats_per_bar, (int, np.integer)):
+        raise ValueError("Expected 3 or 4 quarters per bar")
     from .review_sweep_phase import refine_sweep_phase
-    result = refine_sweep_phase(source, drums, events, rate, drum_start=drum_start)
-    result = keep_leading_hits(source, drums, raw, isolated, result, rate, drum_start=drum_start)
+    result = refine_sweep_phase(source, drums, events, rate, drum_start=drum_start, beats_per_bar=beats_per_bar)
+    result = keep_leading_hits(source, drums, raw, isolated, result, rate, drum_start=drum_start, beats_per_bar=beats_per_bar)
     if drum_start == 0:
-        clipped = check_clipped_start(source, drums, result, rate)
+        clipped = check_clipped_start(source, drums, result, rate, beats_per_bar=beats_per_bar)
         if clipped:
             if clipped["offset"] >= 0:
                 result[0].update(frame=clipped["offset"], event=clipped, reason=clipped["method"])

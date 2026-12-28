@@ -1,0 +1,552 @@
+diff --git a/superdj/pulse_audit.py b/superdj/pulse_audit.py
+--- a/superdj/pulse_audit.py
++++ b/superdj/pulse_audit.py
+@@ -242,0 +243 @@
++
+diff --git a/superdj/pulse_bar_clock.py b/superdj/pulse_bar_clock.py
+--- a/superdj/pulse_bar_clock.py
++++ b/superdj/pulse_bar_clock.py
+@@ -189,0 +190 @@
++
+diff --git a/superdj/pulse_bass.py b/superdj/pulse_bass.py
+--- a/superdj/pulse_bass.py
++++ b/superdj/pulse_bass.py
+@@ -237,0 +238 @@
++
+diff --git a/superdj/pulse_clock.py b/superdj/pulse_clock.py
+--- a/superdj/pulse_clock.py
++++ b/superdj/pulse_clock.py
+@@ -19 +19 @@
+-def subdivision_guides(quarter_frames, *, origin_frame=0, subdivision_frames=None):
++def subdivision_guides(quarter_frames, *, origin_frame=0):
+@@ -21,4 +20,0 @@
+-
+-    An optional recorded clock supplies every interior position, in the
+-    same coordinates as the quarters. Keep it sample-exact, require each
+-    entry to belong to its own subdivision and never count it as an attack.
+@@ -45,18 +41 @@
+-    regular = (whole + ((fraction > 2) | ((fraction == 2) & odd))).ravel()
+-    if subdivision_frames is None:
+-        return regular
+-    values = np.asarray(subdivision_frames, dtype=object)
+-    if (values.shape != regular.shape or any(
+-            not isinstance(t, Integral) or isinstance(t, bool) or not 0 <= t < int(frames[-1])
+-            for t in values)):
+-        raise ValueError("Expected one integer per source subdivision, excluding the terminal boundary")
+-    recorded = values.astype(np.int64)
+-    if not np.array_equal(recorded[::4], frames[:-1]) or np.any(np.diff(recorded) <= 0):
+-        raise ValueError("Recorded positions must increase and preserve all quarter frames")
+-    # Use integer midpoints between adjacent labels. A position on the
+-    # midpoint is ambiguous and must not be assigned to either side.
+-    steps = np.diff(np.r_[regular, frames[-1]])
+-    shifts = 2*(recorded-regular)
+-    if np.any(shifts >= steps) or np.any(-shifts[1:] >= steps[:-1]):
+-        raise ValueError("Recorded position crosses a subdivision boundary")
+-    return recorded
++    return (whole + ((fraction > 2) | ((fraction == 2) & odd))).ravel()
+@@ -132,0 +112 @@
++
+diff --git a/superdj/pulse_consensus.py b/superdj/pulse_consensus.py
+--- a/superdj/pulse_consensus.py
++++ b/superdj/pulse_consensus.py
+@@ -138,0 +139 @@
++
+diff --git a/superdj/pulse_detail.py b/superdj/pulse_detail.py
+--- a/superdj/pulse_detail.py
++++ b/superdj/pulse_detail.py
+@@ -147,24 +146,0 @@
+-    # A weak bass ramp can start before the first resolvable crest. Never
+-    # extrapolate a single fit past the fine adjustment range. Re-detect it
+-    # at its proposed start in both signals and keep the physical evidence.
+-    if found and -430*rate <= found[0]*1.e6 < -250*rate:
+-        delta, proof = found
+-        hit = frame+delta
+-        margin = round(.068*rate)
+-        if hit < margin or hit+margin > len(y):
+-            return None
+-        repeated = tone_estimate(x, y, hit, rate)
+-        if not repeated or abs(repeated[0])*1.e6 > 25*rate:
+-            return None
+-        fits = [result[k] for result in (proof, repeated[1]) for k in ('source', 'layer')]
+-        starts = [f['first']-delta for f in fits[:2]]+[f['first'] for f in fits[2:]]
+-        if (max(abs(v) for v in starts)*1.e6 > 25*rate
+-                or max(v['frequency_hz'] for v in fits) > 260
+-                or max(v['sensitivity_us'] for v in fits) > 15
+-                or min(v['rise_ms'] for v in fits) < .8):
+-            return None
+-        from .pulse_masked import _confirm
+-        evidence = _confirm(x, y, hit, rate)
+-        if len(evidence) < 2:
+-            return None
+-        return delta, dict(proof, recheck=repeated[1], support=evidence)
+@@ -213 +189 @@
+-                or row['reason'] not in _TONES+_BURSTS+('outer_transient',)):
++                or row['reason'] not in _TONES+_BURSTS):
+@@ -225,5 +201,2 @@
+-        elif kind in _BURSTS or kind == 'outer_transient':
+-            noise = _near_noise(x, drums, at, rate) if kind in _BURSTS else None
+-            if noise is None:
+-                from .pulse_bursts import noisy_pickup
+-                noise = noisy_pickup(x, drums, at, rate)
++        elif kind in _BURSTS:
++            noise = _near_noise(x, drums, at, rate)
+diff --git a/superdj/pulse_edges.py b/superdj/pulse_edges.py
+--- a/superdj/pulse_edges.py
++++ b/superdj/pulse_edges.py
+@@ -238,0 +239 @@
++
+diff --git a/superdj/pulse_flanks.py b/superdj/pulse_flanks.py
+--- a/superdj/pulse_flanks.py
++++ b/superdj/pulse_flanks.py
+@@ -175,0 +176 @@
++
+diff --git a/superdj/pulse_foreground.py b/superdj/pulse_foreground.py
+--- a/superdj/pulse_foreground.py
++++ b/superdj/pulse_foreground.py
+@@ -346,0 +347 @@
++
+diff --git a/superdj/pulse_instruments.py b/superdj/pulse_instruments.py
+--- a/superdj/pulse_instruments.py
++++ b/superdj/pulse_instruments.py
+@@ -161,0 +162 @@
++
+diff --git a/superdj/pulse_lead.py b/superdj/pulse_lead.py
+--- a/superdj/pulse_lead.py
++++ b/superdj/pulse_lead.py
+@@ -111,0 +112 @@
++
+diff --git a/superdj/pulse_map.py b/superdj/pulse_map.py
+--- a/superdj/pulse_map.py
++++ b/superdj/pulse_map.py
+@@ -59,17 +58,0 @@
+-    from .pulse_direct import verify_coarse
+-    pairs = verify_coarse(x, y, ticks, rate, meter, pairs)
+-    from .pulse_underlay import recover_underlay
+-    pairs = recover_underlay(x, y, pairs, rate)
+-    from .pulse_sweeps import refine_sweeps
+-    pairs = refine_sweeps(x, y, pairs, rate)
+-    from .pulse_reconcile import reconcile
+-    estimates = []
+-    pairs = reconcile(x, y, pairs, rate, full=False, source_review=estimates)
+-    for row, estimate in zip(raw, estimates):
+-        if estimate["reason"] != "unmeasured":
+-            row["stereo_candidate"] = estimate
+-    for row, peer in zip(raw, pairs):
+-        if not peer.get('event') and peer.get("bass_body"):
+-            row["bass_body"] = peer["bass_body"]
+-            if peer.get("secondary_onsets"):
+-                row["secondary_onsets"] = peer["secondary_onsets"]
+@@ -79 +62 @@
+-def _partial_pairs(x, stem, origin, start, end, ticks, rate, meter, *, observations=None):
++def _partial_pairs(x, stem, origin, start, end, ticks, rate, meter):
+@@ -97 +80 @@
+-        local, joint = _observations(dry, wet, ticks[begin:begin+width]-left, rate, meter)
++        _, joint = _observations(dry, wet, ticks[begin:begin+width]-left, rate, meter)
+@@ -99,10 +82 @@
+-            if begin != first and j < first+width:
+-                continue
+-            if peer is None:
+-                record = local[j-begin]
+-                if observations is not None and record.get("bass_body"):
+-                    body = record["bass_body"]
+-                    observations[j]["bass_body"] = dict(body, slot=j, region=body["region"]+left-start)
+-                    if record.get("secondary_onsets"):
+-                        observations[j]["secondary_onsets"] = [
+-                            dict(p, frame=p["frame"]+left-start) for p in record["secondary_onsets"]]
++            if (begin != first and j < first+width) or peer is None:
+@@ -111,3 +84,0 @@
+-            if peer.get("secondary_onsets"):
+-                result[j]["secondary_onsets"] = [dict(p, frame=p["frame"]+left-start)
+-                                                for p in peer["secondary_onsets"]]
+@@ -115,42 +85,0 @@
+-
+-
+-def _repeats(f, stem, origin, ticks, measured, rate, meter):
+-    """Reuse the actual drum evidence and read bounded neighbouring context.
+-
+-    Each block has eight bars, independent of the smaller analysis chunks.
+-    Never fill a truncated layer or treat a locally aligned tail as a hit.
+-    """
+-    from .pulse_family import trace_bass_families
+-    width = 8*meter*4
+-    pad = round(.44*rate)
+-    out = []
+-    for first in range(0, len(ticks), width):
+-        part = measured[first:first+width]
+-        if len(part) <= 8*meter or not any(p.get("bass_body") for p in part):
+-            continue
+-        lo = max(0, -origin, int(ticks[first])-pad)
+-        hi = min(f.frames, stem.frames-origin, int(ticks[first+len(part)-1])+pad)
+-        if lo > ticks[first] or hi <= ticks[first+len(part)-1]:
+-            continue
+-        x = _read(f, lo, hi)
+-        y = _read(stem, lo+origin, hi+origin)
+-        local = []
+-        for j, p in enumerate(part):
+-            q = dict(p, slot=j, guide=p["guide"]-lo)
+-            if p.get("frame") is not None:
+-                q["frame"] = p["frame"]-lo
+-            if p.get("bass_body"):
+-                detail = p["bass_body"]
+-                q["bass_body"] = dict(detail, region=detail["region"]-lo)
+-            local.append(q)
+-        found = trace_bass_families(x, y, local, rate, beats_per_bar=meter)
+-        for group in found["families"]:
+-            summary = group["drift"]
+-            if summary:
+-                summary = dict(summary, first=summary["first"]+first, last=summary["last"]+first)
+-            out.append(dict(seed=group["seed_slot"]+first, drift=summary,
+-                            references=[j+first for j in group["references"]],
+-                            cells=[[first+p["slot"], p["status"], p.get("source_offset"),
+-                                    p.get("layer_offset"), p.get("carrier_hz")]
+-                                   for p in group["positions"]]))
+-    return out
+@@ -165,2 +93,0 @@
+-    unresolved_bass = []
+-    pulse_evidence, source_only, other_hits = [], [], []
+@@ -184,2 +111 @@
+-            peers = _partial_pairs(x, stem, origin, start, end, part, rate, meter,
+-                                   observations=observed)
++            peers = _partial_pairs(x, stem, origin, start, end, part, rate, meter)
+@@ -187,21 +112,0 @@
+-        # A separate stereo search may identify another instrument where
+-        # the drum test could not certify a hit. It never changes 'cells'.
+-        from .pulse_spatial import source_fronts
+-        mask = np.array([peer is None for peer in peers])
+-        if np.any(mask):
+-            # Reuse the full-resolution stereo pass where it covered the
+-            # original interval. A partial stem has a different origin, so
+-            # search the complete source window again in that case.
+-            need = mask & np.array(["stereo_candidate" not in p for p in observed])
+-            extra = source_fronts(x, part-start, rate, mask=need) if any(need) else ()
+-            for j_local in np.flatnonzero(mask):
+-                hyp = extra[j_local] if need[j_local] else observed[j_local]["stereo_candidate"]
+-                if hyp.get("frame") is None:
+-                    continue
+-                at = start+int(hyp["frame"])
+-                if not 0 <= at < f.frames:
+-                    continue
+-                slot = j+hyp["slot"]
+-                value = np.interp(at,*anchors)
+-                source_only.append([slot,at,hyp["reason"],
+-                                    round((value-int(target[slot]))*1e6/rate,3)])
+@@ -210,10 +114,0 @@
+-            body = None
+-            if peer is None and u.get("bass_body"):
+-                detail = u["bass_body"]
+-                body = dict(detail, slot=slot, region=detail["region"]+start)
+-                unresolved_bass.append(body)
+-            for extra in (peer or u).get("secondary_onsets", ()):
+-                other = start+extra["frame"]
+-                if 0 <= other < f.frames:
+-                    other_hits.append([slot, other, extra["source_method"],
+-                                       round((np.interp(other, *anchors)-int(target[slot]))*1e6/rate, 3)])
+@@ -229,4 +123,0 @@
+-            pulse_evidence.append(dict(slot=slot, guide=int(ticks[slot]),
+-                                       frame=frame if peer else None,
+-                                       event=peer.get("event") if peer else None,
+-                                       bass_body=body if reason!="outside_clip" else None))
+@@ -237,2 +127,0 @@
+-    repeats = (_repeats(f, stem, origin, ticks, pulse_evidence, rate, meter)
+-               if stem is not None and unresolved_bass else [])
+@@ -241,7 +130 @@
+-                partial_stem_chunks=partial, bass_bodies_without_front=unresolved_bass,
+-                advisory=dict(stereo_only_columns=["slot","source_frame","kind","projected_us"],
+-                              stereo_only=source_only,
+-                              additional_columns=["slot","source_frame","kind","projected_us"],
+-                              additional=other_hits,
+-                              phase_columns=["slot","state","source_offset","layer_offset","carrier_hz"],
+-                              repeated_bass=repeats, scope="No new attacks or locks"),
++                partial_stem_chunks=partial,
+@@ -338,0 +222 @@
++
+diff --git a/superdj/pulse_masked.py b/superdj/pulse_masked.py
+--- a/superdj/pulse_masked.py
++++ b/superdj/pulse_masked.py
+@@ -238,4 +237,0 @@
+-    # A centred accent can cover one channel of a panned drum. Compare
+-    # its side channel after the same causal whitening and filtering.
+-    # This competes with the other projections, never an extra vote.
+-    yield 'side_band', 'spatial_band', np.diff(u, axis=1), np.diff(v, axis=1)
+diff --git a/superdj/pulse_overlap.py b/superdj/pulse_overlap.py
+--- a/superdj/pulse_overlap.py
++++ b/superdj/pulse_overlap.py
+@@ -256,0 +257 @@
++
+diff --git a/superdj/pulse_ramp.py b/superdj/pulse_ramp.py
+--- a/superdj/pulse_ramp.py
++++ b/superdj/pulse_ramp.py
+@@ -247,0 +248 @@
++
+diff --git a/superdj/pulse_repeats.py b/superdj/pulse_repeats.py
+--- a/superdj/pulse_repeats.py
++++ b/superdj/pulse_repeats.py
+@@ -130,0 +131 @@
++
+diff --git a/superdj/pulse_stability.py b/superdj/pulse_stability.py
+--- a/superdj/pulse_stability.py
++++ b/superdj/pulse_stability.py
+@@ -66,4 +66,3 @@
+-    from .pulse_candidates import extras
+-    shifted = [analyze_percussion(source, drums, q+shift, rate, beats_per_bar=beats_per_bar)
+-               for shift in shifts]
+-    sides = [measured(rows, shift) for rows, shift in zip(shifted, shifts)]
++    sides = [measured(analyze_percussion(source, drums, q+shift, rate,
++                                         beats_per_bar=beats_per_bar), shift)
++             for shift in shifts]
+@@ -82,3 +81 @@
+-        additional = {name: extras(rows[i], i, len(source)) for name, rows in
+-                      zip(("earlier", "original", "later"), (shifted[0], original, shifted[1]))}
+-        cells.append(dict(slot=i, original=middle, earlier=left, later=right, additional=additional,
++        cells.append(dict(slot=i, original=middle, earlier=left, later=right,
+@@ -93,0 +91 @@
++
+diff --git a/superdj/review_events.py b/superdj/review_events.py
+--- a/superdj/review_events.py
++++ b/superdj/review_events.py
+@@ -215,10 +215 @@
+-    transients = recover_overlaps(source, drums, detailed, rate, drum_start=drum_start)
+-    from .pulse_underlay import recover_underlay
+-    transients = recover_underlay(source, drums, transients, rate, drum_start=drum_start)
+-    from .pulse_sweeps import refine_sweeps
+-    measured = refine_sweeps(source, drums, transients, rate, drum_start=drum_start)
+-    from .pulse_reconcile import reconcile
+-    from .pulse_pinpoint import refine_recurrent
+-    placed = reconcile(source, drums, measured, rate, drum_start=drum_start)
+-    return refine_recurrent(source, drums, placed, rate, drum_start=drum_start,
+-                            beats_per_bar=beats_per_bar)
++    return recover_overlaps(source, drums, detailed, rate, drum_start=drum_start)
+diff --git a/superdj/review_percussion.py b/superdj/review_percussion.py
+--- a/superdj/review_percussion.py
++++ b/superdj/review_percussion.py
+@@ -280 +280 @@
+-def measure_native(audio, ticks, rate, *, beats_per_bar=4, fast=False, direct_mask=None):
++def measure_native(audio, ticks, rate, *, beats_per_bar=4, fast=False):
+@@ -284,3 +284 @@
+-    precede the proposed trim. An optional direct_mask limits work to
+-    individual observations. This mode never learns a recurring pattern from
+-    a selected subset. Repeated transients require an independently
++    precede the proposed trim. Repeated transients require an independently
+@@ -299,8 +297 @@
+-    if direct_mask is not None:
+-        selected = np.asarray(direct_mask)
+-        if selected.shape != interior.shape or selected.dtype.kind != 'b':
+-            raise ValueError("A direct mask needs one boolean per slot")
+-        interior &= selected
+-        for i in np.flatnonzero(~selected):
+-            result[i]["reason"] = "not_examined"
+-    for phase in range(4) if direct_mask is None else ():
++    for phase in range(4):
+@@ -345,0 +337 @@
++
+diff --git a/superdj/review_stretch.py b/superdj/review_stretch.py
+--- a/superdj/review_stretch.py
++++ b/superdj/review_stretch.py
+@@ -112,64 +112 @@
+-def _staggered_plan(body, total, guard, width):
+-    """Try unequal periods when equal divisions fall between local peaks.
+-
+-    This is only used for short, stationary centres that passed the energy,
+-    bandwidth and transient guards. Evaluate both channels separately. Keep
+-    each overlap inside the centre and the sum of all steps exactly total.
+-    """
+-    if len(body) > 6*width:
+-        return None
+-
+-    cache = {}
+-
+-    def sliding(values):
+-        cs = np.vstack((np.zeros((1, 2)), np.cumsum(values, axis=0)))
+-        return cs[width:] - cs[:-width]
+-
+-    def match(step, cursor):
+-        # The second window starts at cursor or later in the unshifted
+-        # centre. Its paired window is exactly step samples to the right.
+-        if step not in cache:
+-            left, right = body[:-step], body[step:]
+-            score = 2*sliding(left*right) / (sliding(left*left+right*right)+1.e-16)
+-            joint = score.mean(axis=1)
+-            weakest = score.min(axis=1)
+-            cache[step] = np.where((weakest >= .50) & (joint >= .65),
+-                                   .5*(joint+weakest), -1.)
+-        scores = cache[step]
+-        if cursor >= len(scores):
+-            return None
+-        index = cursor+int(np.argmax(scores[cursor:]))
+-        if scores[index] < 0:
+-            return None
+-        return index, float(scores[index])
+-
+-    best = None
+-    for count in range(2, 5):
+-        # One exceptional step. Bound the deviation of *every* step by
+-        # a third of the crossfade, including the exact integer remainder.
+-        low = max(width, (total-count*width//3+count-1)//count)
+-        high = min(len(body)-width, (total+count*width//3)//count)
+-        for regular in range(low, high+1):
+-            other = total-regular*(count-1)
+-            if not low <= other <= high:
+-                continue
+-            for index in range(count):
+-                plan, before, cursor = [], 0, guard
+-                for j in range(count):
+-                    step = other if j == index else regular
+-                    after = before+step
+-                    hit = match(step, max(0, cursor-guard-after))
+-                    if hit is None:
+-                        break
+-                    start, score = hit
+-                    pos = start+guard+after
+-                    plan.append((pos, before, after, score))
+-                    before, cursor = after, pos+width
+-                if before == total:
+-                    merit = min(p[-1] for p in plan)
+-                    if best is None or merit > best[0]:
+-                        best = (merit, plan)
+-    return best
+-
+-
+-def _sustain_plan(x, target, rate):
++def _extend_sustain(x, y, rate):
+@@ -182 +119 @@
+-    total = target-len(x)
++    total = len(y)-len(x)
+@@ -184 +121 @@
+-    if total <= 0 or target>2*len(x) or available < 2*width:
++    if total <= 0 or len(y)>2*len(x) or available < 2*width:
+@@ -226,2 +162,0 @@
+-        best = _staggered_plan(body, total, guard, width)
+-    if best is None:
+@@ -229,6 +163,0 @@
+-    return best[1], guard, width
+-
+-
+-def _extend_sustain(x, y, prepared):
+-    plan, guard, width = prepared
+-    total = len(y)-len(x)
+@@ -237 +166 @@
+-    for pos,before,after,_ in plan:
++    for pos,before,after,_ in best[1]:
+@@ -245,4 +174,4 @@
+-    return len(plan)
+-
+-
+-def landmark_conflicts(landmarks, rate, *, allow_sustain=False, rigid_intervals=()):
++    return len(best[1])
++
++
++def landmark_conflicts(landmarks, rate, *, allow_sustain=False):
+@@ -253,2 +181,0 @@
+-    Rigid intervals are explicit zero-based edges between inner landmarks.
+-    Only exact positive translations need no intervening grain or crossfade.
+@@ -264,11 +190,0 @@
+-    try:
+-        protected = list(rigid_intervals)
+-    except TypeError as exc:
+-        raise ValueError("Expected rigid interval indices") from exc
+-    for i in protected:
+-        if (not isinstance(i, (int, np.integer)) or isinstance(i, (bool, np.bool_))
+-                or not 0 < i < len(gaps)-1):
+-            raise ValueError("A rigid interval must join two inner landmarks")
+-        if gaps[i, 0] <= 0 or gaps[i, 0] != gaps[i, 1]:
+-            raise ValueError("Both ends must use the same integer translation")
+-        close[i] = False
+@@ -284 +200 @@
+-def check_observed_spacing(rows, targets, rate, *, read_interval=None):
++def check_observed_spacing(rows, targets, rate):
+@@ -303,31 +219,11 @@
+-    # Only the exceptional stretch can be rescued here. Never charge the
+-    # ordinary renderer with a failed bridge before testing the actual centre.
+-    checks, unresolved = [], []
+-    for gap in conflicts:
+-        if (read_interval is None or gap["reason"] != "extension"
+-                or gap["target_samples"] > 2*gap["source_samples"]
+-                or gap["source_samples"] > 2*rate):
+-            unresolved.append(gap)
+-            continue
+-        i, j = gap["left_slot"], gap["right_slot"]
+-        x = read_interval(int(rows[i]["frame"]), int(rows[j]["frame"]))
+-        if (not isinstance(x, np.ndarray) or x.shape != (gap["source_samples"], 2)
+-                or x.dtype.kind != "f" or not np.isfinite(x).all()):
+-            raise ValueError("Invalid source interval for sustained overlap")
+-        item = dict(left_slot=i, right_slot=j)
+-        try:
+-            plan, _, _ = _sustain_plan(x, gap["target_samples"], rate)
+-        except ValueError as exc:
+-            unresolved.append(gap)
+-            item.update(status="unsupported", message=str(exc))
+-        else:
+-            item.update(status="supported", merit=min(float(v[-1]) for v in plan),
+-                        shifts=[int(end-start) for _, start, end, _ in plan])
+-        checks.append(item)
+-    return dict(measured=len(ids), conflicts=conflicts, audio_checked=bool(checks),
+-                sustain_checks=checks, remaining_conflicts=unresolved,
+-                scope="review landmark spacing and exceptional sustained centres only")
+-
+-
+-def _prepare_landmarks(audio, landmarks, rate, allow_sustain, rigid_intervals):
+-    """Check all exceptional stretches before the first normal bridge."""
++    return dict(measured=len(ids), conflicts=conflicts, audio_checked=False,
++                scope="review landmark spacing only, no automatic rejection of a recording")
++
++
++def render_landmarks(audio, landmarks, rate, *, allow_sustain=False):
++    """Translate source frames to deck frames, preserving both trim boundaries.
++
++    The map must contain (source trim, 0), all inner anchors, then
++    (exclusive source end, exclusive output end). Do not clamp, extrapolate,
++    pad missing material or insert a beat at the beginning of a clip.
++    """
+@@ -341 +237 @@
+-    if landmark_conflicts(points, rate, allow_sustain=allow_sustain, rigid_intervals=rigid_intervals):
++    if landmark_conflicts(points, rate, allow_sustain=allow_sustain):
+@@ -346,33 +241,0 @@
+-    plans = {}
+-    for i, ((s, t), (end, stop)) in enumerate(zip(points, points[1:])):
+-        if stop-t > 1.85*(end-s):
+-            try:
+-                plans[i] = _sustain_plan(audio[s:end], int(stop-t), rate)
+-            except ValueError as exc:
+-                raise ValueError(f"Landmarks {i} to {i+1}: {exc}") from exc
+-    return points, plans
+-
+-
+-def preflight_sustains(audio, landmarks, rate, *, allow_sustain=False, rigid_intervals=()):
+-    """Check critical wide stretches on both channels without rendering.
+-
+-    Report the accepted seams for later inspection. No result from this
+-    function certifies ordinary joins, the mixed waveform or its export.
+-    """
+-    _, plans = _prepare_landmarks(audio, landmarks, rate, allow_sustain, rigid_intervals)
+-    return [dict(left=i, right=i+1, guard=int(guard), width=int(width),
+-                 shifts=[int(end-start) for _, start, end, _ in plan],
+-                 merit=min(float(p[-1]) for p in plan))
+-            for i, (plan, guard, width) in plans.items()]
+-
+-
+-def render_landmarks(audio, landmarks, rate, *, allow_sustain=False, rigid_intervals=()):
+-    """Translate source frames to deck frames, preserving both trim boundaries.
+-
+-    The map must contain (source trim, 0), all inner anchors, then
+-    (exclusive source end, exclusive output end). Do not clamp, extrapolate,
+-    pad missing material or insert a beat at the beginning of a clip.
+-    An explicitly grouped pair retains its exact spacing and the complete
+-    intervening stereo audio. The guards on both outer sides still apply.
+-    """
+-    points, plans = _prepare_landmarks(audio, landmarks, rate, allow_sustain, rigid_intervals)
+@@ -381,5 +244,3 @@
+-    for i, ((s, t), (end, stop)) in enumerate(zip(points, points[1:])):
+-        if i in plans:
+-            joins += _extend_sustain(audio[s:end], out[t:stop], plans[i])
+-        else:
+-            joins += _bridge(audio[s:end], out[t:stop], rate)
++    for (s,t),(end,stop) in zip(points,points[1:]):
++        bridge = _extend_sustain if stop-t > 1.85*(end-s) else _bridge
++        joins += bridge(audio[s:end], out[t:stop], rate)
+diff --git a/superdj/review_witness.py b/superdj/review_witness.py
+--- a/superdj/review_witness.py
++++ b/superdj/review_witness.py
+@@ -192,3 +191,0 @@
+-        if r.get("reason") == "not_examined" or d.get("reason") == "not_examined":
+-            row["reason"] = "not_examined"
+-            continue

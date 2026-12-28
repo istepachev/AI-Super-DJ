@@ -1093,7 +1093,6 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
         transitions = deepcopy(transition_inputs)
         warnings = []
         warning_start = 0
-        clips = []
         record = live_source if live_source is not None else by_id[identity]
         from .stretch_backend import selected_backend,backend_arguments
         track_engine=selected_backend(record,rubberband_engine)
@@ -1150,8 +1149,12 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
         gain_db = min(max_gain_db, matching_gain,
                       20 * math.log10(track_peak_ceiling / max(peak, 1e-12)))
         gain = 10 ** (gain_db / 20)
+        from .pulse_map import handles, source_cells
+        trim_context = None
         with sf.SoundFile(decoded) as original, sf.SoundFile(clip_input, "w", samplerate=sample_rate,
                                                            channels=2, subtype="FLOAT", format="WAV") as dest:
+            if head[identity] or tail[identity]:
+                trim_context = handles(original,first_frame,end_frame,gain)
             original.seek(first_frame)
             _copy_region(original, dest, source_frames, gain)
         decoded.unlink()
@@ -1191,6 +1194,33 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
                     indexed_source_call('source_controls',refine_with_native_clock_recovery,clip_input,warp,sample_rate,kick_evidence,
                         enabled=render_controls['allow_supported_native_clock_recovery'])
                     indexed_source_call('source_references',retain_mixture_references,clip_input,warp,sample_rate)
+                    from .pulse_preflight import before_stretch
+                    clocks = {role: window.clock
+                              for role, window in (('head', head[identity]), ('tail', tail[identity]))
+                              if window and window.clock}
+                    shared_beats = {role: int(clock['beats']) for role, clock in clocks.items()}
+                    forecast = before_stretch(warp, shared_beats,
+                                              source_path=clip_input, sample_rate=sample_rate,
+                                              allow_native_attack_preservation=allow_native_attack_preservation)
+                    if forecast:
+                        warp['source_pulse_preflight'] = forecast
+                        if rolling_storage and position > start and 'head' in forecast:
+                            from .pulse_preflight import before_incoming
+                            before_incoming(clips[position-1], transitions[position-1], forecast['head'])
+                    if shared_beats:
+                        from .execution import phase
+                        with phase('source_subdivision_preflight'):
+                            warp['source_subdivisions'] = source_cells(
+                                clip_input, warp, kick_evidence, shared_beats, sample_rate,
+                                context=trim_context, beats_per_bar=(record.get('grid') or {}).get('meter') or 4,
+                                output_clocks={role: clock.get('output_frames') for role,clock in clocks.items()},
+                                record=record)
+                            if rolling_storage and position > start and 'head' in shared_beats:
+                                from .pulse_transfer import pair_forecast
+                                early = pair_forecast(clips[position-1].get('warp'), warp,
+                                                      sample_rate, project_incoming=True)
+                                if early:
+                                    transitions[position-1]['before_incoming_subdivisions'] = early
                 except SourceWindowFailure as error:
                     # Reject measured source impossibility before the first
                     # expensive stretch. Only this explicit failure type may
@@ -1499,10 +1529,20 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
                         final_attack["maximum_measured_drift_seconds"] <= .003),
                     "backend_controls_precompensated": len(audits) > 1}
                 if use_kicks:warp['post_render_kick_audit']=warp['post_render_transient_audit']
-            if align_layers and any(w and w.clock for w in (head[identity], tail[identity])):
+                if warp.get('source_subdivisions') and not rolling_storage:
+                    from .pulse_transfer import observe_deck
+                    from .execution import phase as measure_stage
+                    with measure_stage('rendered_subdivision_readback'):
+                        warp['rendered_subdivisions'] = observe_deck(
+                            clip_input, clip_output, warp['source_subdivisions'], sample_rate)
+            if (align_layers and not (rolling_storage and warp.get('source_subdivisions'))
+                    and any(w and w.clock for w in (head[identity], tail[identity]))):
                 warp['paired_layers'] = paired_layers.measure_windows(
                     clip_input, clip_output, warp, {'head': head[identity], 'tail': tail[identity]}, sample_rate)
-            clip_input.unlink()
+            # A rolling deck can still move by integer samples below. Keep
+            # the exact, gain-matched reference only until that decision.
+            if not (rolling_storage and warp.get('source_subdivisions')):
+                clip_input.unlink()
         else:
             clip_input.replace(clip_output)
         creative_warp = None
@@ -1556,7 +1596,7 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
                     from .kick_grid import preserve_rendered_attacks
                     preserve_rendered_attacks(vocal_path,vocal_source['path'],warp,sample_rate,gain=gain,
                         roles=warp['native_attack_preservation']['roles'],record_templates=False)
-        clips.append({"id": identity, "audio_path": str(clip_output), "source_path": str(source_path),
+        prepared_clip = {"id": identity, "audio_path": str(clip_output), "source_path": str(source_path),
                       "aligned_vocal_path": vocal_path,
                       "rubberband_engine":track_engine if warp else None,"rubberband_options":list(engine_args) if warp else [],
                       "prepared_path": str(prepared_path), "preparation_provenance": preparation,
@@ -1569,17 +1609,20 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
                       "grid_confidence": record.get("grid_confidence"),
                       "human_reviewed": bool((record.get("grid") or {}).get("human_reviewed")),
                       "output_frames": sf.info(clip_output).frames,
-                      "duration_seconds": sf.info(clip_output).frames / sample_rate})
+                      "duration_seconds": sf.info(clip_output).frames / sample_rate}
         if section:
-            clips[-1]["section_policy"] = section
+            prepared_clip["section_policy"] = section
             if 'target_solo_seconds' not in section:
-                clips[-1]["rendered_selected_span_in_3_4_minutes"] = 180 <= clips[-1]["duration_seconds"] <= 240
-            if 'target_solo_seconds' not in section and not clips[-1]["rendered_selected_span_in_3_4_minutes"]:
+                prepared_clip["rendered_selected_span_in_3_4_minutes"] = 180 <= prepared_clip["duration_seconds"] <= 240
+            if 'target_solo_seconds' not in section and not prepared_clip["rendered_selected_span_in_3_4_minutes"]:
                 warnings.append(f"{identity}: rendered selected span outside 3–4 minutes; source/tempo/manual exception retained")
         def updates(index):
             return {k: v for k, v in transitions[index].items()
                     if k not in transition_inputs[index] or v != transition_inputs[index][k]}
-        return {'clip': clips.pop(), 'warnings': warnings[warning_start:],
+        reference = (clip_input if rolling_storage and warp and warp.get('source_subdivisions')
+                     else None)
+        return {'clip': prepared_clip, 'warnings': warnings[warning_start:],
+                **({'pulse_reference': reference} if reference is not None else {}),
                 'previous_transition': updates(position-1) if position else {},
                 'next_transition': updates(position) if position < len(transitions) else {}}
 
@@ -1594,6 +1637,14 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
         @derived_scope()
         def produce():
             nonlocal transition
+            # No fader or foreground recipe can add observations to these
+            # already frozen deck audits. Keep the final gate independent.
+            from .transition_quality import preflight_decks
+            from .pulse_transfer import pair_forecast
+            pair = pair_forecast(clips[position-1].get('warp'), clip.get('warp'), sample_rate)
+            if pair:
+                transition['before_handoff_subdivisions'] = pair
+            preflight_decks(clips[position-1:position+1], transition)
             with sf.SoundFile(clips[position-1]['audio_path']) as source:
                 source.seek(clips[position-1]['output_frames'] - incoming)
                 previous_tail = source.read(incoming, dtype='float32', always_2d=True)
@@ -1698,7 +1749,11 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
                             return verify_overlap(previous_tail,block,candidate,sample_rate,clips[position-1:position+1],selected,
                                 vocal_out=previous_vocal,vocal_in=incoming_vocal,style=plan.get('style','default'),beat_phase=beat_phase)
                         def verify_blended_fronts(pcm,rate,wa,wb,gain,destination,**options):
-                            try:return verify_raw_fronts(pcm,rate,wa,wb,gain,destination,**options)
+                            try:
+                                preflight_decks(clips[position-1:position+1], transition,
+                                                signals=(previous_tail, block), sample_rate=rate,
+                                                style=plan.get('style','default'), beat_phase=beat_phase)
+                                return verify_raw_fronts(pcm,rate,wa,wb,gain,destination,**options)
                             except ValueError as error:
                                 from .orchestration import legacy_mid_alternative
                                 from .transition_quality import TransitionFailure
@@ -1848,6 +1903,9 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
             'previous': {k:v for k,v in transition_inputs[position-1].items() if k!='difficult_transition'} if position else None,
             'next': {k:v for k,v in transition_inputs[position].items() if k!='difficult_transition'} if position < len(transitions) else None, 'controls': render_controls}
         try:
+            if not concurrent and position > start:
+                from .pulse_preflight import before_next_track
+                before_next_track(clips[position-1], transitions[position-1])
             if rolling_storage:
                 from .rolling_stems import live_record
                 with live_record(by_id[identity], directory, ffmpeg) as source:
@@ -1910,10 +1968,31 @@ def render_plan(plan: Mapping[str, Any], records: Sequence[Mapping[str, Any]] | 
                     windows=[(role,w.clock) for role,w in (('head',head[identity]),('tail',tail[identity])) if w],limit=max_local_warp_change)
                 audit_warp_rates(clip['warp'],sample_rate,stage='final timed clip before overlap and delivery')
             _validate_playback_budget(clip, sections.get(identity) or {}, sample_rate)
-            if rolling_storage and allow_native_attack_preservation and not allow_pitch_changing_residual:
-                from .verified_integer_timing import tighten_deck
-                from .kick_grid import rendered_attack_audit as audit_deck
-                tighten_deck(clip, sample_rate, audit_deck)
+            reference = result.pop('pulse_reference', None)
+            try:
+                if rolling_storage and not allow_pitch_changing_residual:
+                    from .verified_integer_timing import tighten_deck
+                    from .kick_grid import rendered_attack_audit as audit_deck
+                    tighten_deck(clip, sample_rate, audit_deck)
+                if reference is not None:
+                    from .pulse_transfer import observe_deck
+                    from .execution import phase as measure_stage
+                    with measure_stage('rendered_subdivision_readback'):
+                        warp = clip['warp']
+                        warp['rendered_subdivisions'] = observe_deck(
+                            reference, clip['audio_path'], warp['source_subdivisions'], sample_rate)
+                    if (not allow_pitch_changing_residual and not allow_native_attack_preservation
+                            and not any(e.get('reviewed_layers') for e in edges[max(0,position-1):position+1])):
+                        from .pulse_lock import refine_interior
+                        with measure_stage('verified_subdivision_alignment'):
+                            refine_interior(clip, reference, sample_rate, audit_deck)
+                    if align_layers:
+                        warp['paired_layers'] = paired_layers.measure_windows(
+                            reference, clip['audio_path'], warp,
+                            {'head': head[identity], 'tail': tail[identity]}, sample_rate)
+            finally:
+                if reference is not None:
+                    reference.unlink()
             clips.append(clip)
             if start and position == start and deck_digest(clip) != rolling.frontier:
                 raise RenderError('Regenerated boundary deck differs from the accepted overlap')

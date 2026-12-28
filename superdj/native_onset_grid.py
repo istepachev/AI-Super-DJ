@@ -265,14 +265,18 @@ def causal_raw_front(mono_native,sr,coarse_seconds):
     return {'filtered_onset_sample':filtered,'raw_onset_sample':int(a+on),'raw_peak_sample':int(a+p),'causal_trailing_window_samples':h}
 
 
-def _meter_evidence(mono,lattice,nominal,old_downbeats):
+def _meter_evidence(mono,lattice,nominal,old_downbeats,*,beats_per_bar=4):
     # Keep bar phase distinct from per-kick phase. Require model phase
     # agreement, plus actual structural changes in source PCM. Dense fills
     # may win many local changes before a major phrase; also inspect phase16.
-    ar=ANALYSIS_RATE;votes=[0]*4;near_count=0
+    m=beats_per_bar
+    if type(m) is not int or m not in (3,4):
+        raise UnconfirmedGrid('Supported source meters are three and four quarters')
+    phrase=4*m
+    ar=ANALYSIS_RATE;votes=[0]*m;near_count=0
     for time in old_downbeats:
         j=_nearest(lattice,time)
-        if abs(lattice[j]-time)<=.125*nominal:votes[j%4]+=1;near_count+=1
+        if abs(lattice[j]-time)<=.125*nominal:votes[j%m]+=1;near_count+=1
     if near_count<8:raise UnconfirmedGrid('Not enough old actual downbeats to establish meter separately')
     phase=int(np.argmax(votes))
     if votes[phase]<.80*near_count:raise UnconfirmedGrid('Old downbeat phase is not sufficiently coherent on new quarter lattice')
@@ -286,20 +290,24 @@ def _meter_evidence(mono,lattice,nominal,old_downbeats):
     en=np.asarray(energy);ch=np.asarray(chroma);med=np.median(en,axis=0);en=(en-med)/np.maximum(np.median(abs(en-med),axis=0),.25)
     s=np.zeros(len(lattice))
     for i in range(1,len(lattice)-1):s[i]=np.linalg.norm(en[i]-en[i-1])/math.sqrt(en.shape[1])+5*np.linalg.norm(ch[i]-ch[i-1])
-    peaks,_=find_peaks(s,distance=5)
+    peaks,_=find_peaks(s,distance=m+1)
     if len(peaks)<3:raise UnconfirmedGrid('No independent source structural metrical evidence')
     selected=[int(i) for i in peaks if s[i]>=np.percentile(s[peaks],70)]
-    scores4=[sum(float(s[i]) for i in selected if i%4==j) for j in range(4)];scores16=[sum(float(s[i]) for i in selected if i%16==j) for j in range(16)]
-    counts4=[sum(i%4==j for i in selected) for j in range(4)];counts16=[sum(i%16==j for i in selected) for j in range(16)]
-    major=int(np.argmax(scores16));local=int(np.argmax(scores4))
-    agrees=(local==phase and counts4[phase]>=3) or (major%4==phase and counts16[major]>=3)
+    def structure(width):
+        scores=[sum(float(s[i]) for i in selected if i%width==j) for j in range(width)]
+        counts=[sum(i%width==j for i in selected) for j in range(width)]
+        return scores,counts,int(np.argmax(scores))
+    bar_scores,bar_counts,local=structure(m)
+    phrase_scores,phrase_counts,major=structure(phrase)
+    agrees=(local==phase and bar_counts[phase]>=3) or (major%m==phase and phrase_counts[major]>=3)
     if not agrees:raise UnconfirmedGrid('Independent source structure does not establish model bar phase on corrected quarter lattice')
-    return {'phase_mod4':phase,'old_model_downbeat_phase_votes':votes,'source_structural_scores_mod4':scores4,'source_structural_scores_mod16':scores16,
-        'source_structural_counts_mod4':counts4,'source_structural_counts_mod16':counts16,'source_structural_boundary_indices':selected,
+    return {f'phase_mod{m}':phase,'old_model_downbeat_phase_votes':votes,
+        f'source_structural_scores_mod{m}':bar_scores,f'source_structural_scores_mod{phrase}':phrase_scores,
+        f'source_structural_counts_mod{m}':bar_counts,f'source_structural_counts_mod{phrase}':phrase_counts,'source_structural_boundary_indices':selected,
         'agreement_basis':'model phase plus independent source spectral/chroma structural boundaries; not human bar verification'}
 
 
-def review_source(audio,sample_rate,beats,downbeats,bpm,*,source_sha256,model_meter_accepted=True):
+def review_source(audio,sample_rate,beats,downbeats,bpm,*,source_sha256,model_meter_accepted=True,beats_per_bar=4):
     """Attempt one bounded constant-clock review; ambiguity leaves original grid.
 
     This function never invents primary events at inferred quarter positions.
@@ -310,8 +318,11 @@ def review_source(audio,sample_rate,beats,downbeats,bpm,*,source_sha256,model_me
           'status':'unconfirmed','auto_applied':False,'original_model_beat_count':len(original_beats),'original_model_downbeat_count':len(original_down),
           'method':'independent source low/upper families; native causal raw-rise phase; withheld distributed validation'}
     try:
-        if not model_meter_accepted or bpm is None or not 55<=float(bpm)<=220 or len(original_beats)<64 or len(original_down)<12 or sr<8000:
+        if (not model_meter_accepted or type(beats_per_bar) is not int or beats_per_bar not in (3,4)
+                or bpm is None or not 55<=float(bpm)<=220 or len(original_beats)<64 or len(original_down)<12 or sr<8000):
             raise UnconfirmedGrid('Unsupported meter, tempo, rate or insufficient full-record source observations')
+        if beats_per_bar==3:
+            base['beats_per_bar']=3
         if any(b<=a for a,b in zip(original_beats,original_beats[1:])):raise UnconfirmedGrid('Original model beat array invalid')
         native=_mono(audio);duration=len(native)/sr;nominal=60/float(bpm)
         if duration/nominal>4096 or not np.isfinite(native).all():raise UnconfirmedGrid('Native review exceeds bounded source duration or has invalid PCM')
@@ -383,7 +394,8 @@ def review_source(audio,sample_rate,beats,downbeats,bpm,*,source_sha256,model_me
             if abs(times[i]-t)<=.125*rp:mapped[i]+=1
             else:off+=1
         if len(mapped)<.65*len(samples) or sum(mapped.values())<.75*len(original_beats):raise UnconfirmedGrid('Quarter association ambiguous or octave disagreement with source model')
-        meter=_meter_evidence(mono,times,rp,original_down);downbeat_indices=list(range(meter['phase_mod4'],len(samples),4))
+        meter=_meter_evidence(mono,times,rp,original_down,beats_per_bar=beats_per_bar)
+        downbeat_indices=list(range(meter[f'phase_mod{beats_per_bar}'],len(samples),beats_per_bar))
         result={**base,'status':CONFIRMED,'corrected_beat_samples':samples,'corrected_beats_seconds':times,'downbeat_indices':downbeat_indices,
             'corrected_bpm':60/rp,'source_clock_period_seconds':rp,'causal_clock_intercept_seconds':ra,'observations':observations,
             'meter_evidence':meter,'clock_evidence':{'low_coherence':coherence,'low_period_seconds':lp,'upper_period_seconds':up,
@@ -416,7 +428,7 @@ def evidence_binding(evidence):
     body={k:evidence.get(k) for k in fields}
     # Reviewed-grid protection is a separate optional binding; existing
     # automatic model review receipts retain their exact prior identity.
-    for k in ('reviewed_grid_preserved','reviewed_anchor_times_seconds','reviewed_downbeat_times_seconds','original_reviewed_grid'):
+    for k in ('reviewed_grid_preserved','reviewed_anchor_times_seconds','reviewed_downbeat_times_seconds','original_reviewed_grid','beats_per_bar'):
         if k in evidence:body[k]=evidence[k]
     return _digest(body)
 
@@ -451,7 +463,7 @@ def decode_native_source(source,ffmpeg,*,sample_rate,expected_duration=None,expe
     return x
 
 
-def review_source_path(source,ffmpeg,beats,downbeats,bpm,*,source_sha256,model_meter_accepted,model_duration):
+def review_source_path(source,ffmpeg,beats,downbeats,bpm,*,source_sha256,model_meter_accepted,model_duration,beats_per_bar=4):
     if not model_meter_accepted or bpm is None or len(beats)<64 or len(downbeats)<12:
         return {'schema':SCHEMA,'status':'unconfirmed','auto_applied':False,'source_sha256':source_sha256,'reason':'unsupported model meter or insufficient original events'}
     try:
@@ -463,7 +475,7 @@ def review_source_path(source,ffmpeg,beats,downbeats,bpm,*,source_sha256,model_m
         after=source.stat();observed=current().digest(source) if current() else sha256(source)
         if observed!=source_sha256 or (before.st_size,before.st_mtime_ns)!=(after.st_size,after.st_mtime_ns):
             raise ValueError('Original source changed during native onset review')
-        result=review_source(audio,rate,beats,downbeats,bpm,source_sha256=source_sha256,model_meter_accepted=True)
+        result=review_source(audio,rate,beats,downbeats,bpm,source_sha256=source_sha256,model_meter_accepted=True,beats_per_bar=beats_per_bar)
         if result.get('status')==CONFIRMED:
             result['decoder_identity']=identity(ffmpeg);result['binding_sha256']=evidence_binding(result)
         return result
@@ -498,6 +510,10 @@ def apply_model_review(review,beats,downbeats,grid_info,diagnostics):
     review=deepcopy(review);old_b=[float(t) for t in beats];old_d=[float(t) for t in downbeats]
     if review.get('status')!=CONFIRMED or grid_info.get('status')!='model_predicted' or grid_info.get('human_reviewed'):
         return old_b,old_d,grid_info,diagnostics,review
+    model=grid_info.get('metrical_decode') or {}
+    if model.get('accepted') and model.get('meter')!=review.get('beats_per_bar',4):
+        review.update(auto_applied=False,reason='Source clock and accepted model meter disagree')
+        return old_b,old_d,grid_info,diagnostics,review
     new=review['corrected_beats_seconds'];new_d=[new[i] for i in review['downbeat_indices']]
     names=('neural_downbeat_probability_by_beat','neural_beat_probability_by_beat')
     old_probs={k:deepcopy(grid_info.get(k,[])) for k in names}
@@ -516,7 +532,7 @@ def apply_model_review(review,beats,downbeats,grid_info,diagnostics):
     adjusted=deepcopy(diagnostics)
     # These are deterministic lattice facts, not a model-posterior upgrade.
     # Existing model confidence/regularity/onset reliability remain unchanged.
-    adjusted.update(bpm=review['corrected_bpm'],meter=4,meter_consistency=1.,downbeat_alignment_max_seconds=0.,downbeat_alignment_median_seconds=0.)
+    adjusted.update(bpm=review['corrected_bpm'],meter=review.get('beats_per_bar',4),meter_consistency=1.,downbeat_alignment_max_seconds=0.,downbeat_alignment_median_seconds=0.)
     review['auto_applied']=True
     review['reason']='Existing near-equivalent geometry confirmed and sample-bound; protect causal phase against repeat body calibration' if same else 'Independent causal source clock confirms changed quarter geometry'
     review['binding_sha256']=evidence_binding(review)
@@ -574,9 +590,11 @@ def confirmed_record(record):
         if e.get('binding_sha256')!=evidence_binding(e):return None
         sr=int(e['source_sample_rate']);samples=e['corrected_beat_samples'];beats=record['beats'];indices=e['downbeat_indices']
         exact_times=e['corrected_beats_seconds']
+        m=e.get('beats_per_bar',4)
+        if type(m) is not int or m not in (3,4) or (grid.get('meter_declared') or grid.get('meter') or m)!=m:return None
         if (len(samples)!=len(beats) or len(exact_times)!=len(samples) or any(abs(float(t)*sr-s)>.0001 for t,s in zip(exact_times,samples)) or
             any(type(s)is not int for s in samples) or
-            any(b<=a for a,b in zip(samples,samples[1:])) or not indices or indices!=list(range(indices[0],len(samples),4))):return None
+            any(b<=a for a,b in zip(samples,samples[1:])) or not indices or not 0<=indices[0]<m or indices!=list(range(indices[0],len(samples),m))):return None
         bars=record['downbeats']
         if len(bars)!=len(indices):return None
         if reviewed:

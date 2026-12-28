@@ -452,7 +452,8 @@ def refine_native_grid_record(record: Mapping[str, Any], *, ffmpeg: str = 'ffmpe
     if not source_hash or _sha256(source)!=source_hash:raise ValueError('Saved source model record no longer matches original source bytes')
     old_b=out.get('beats') or [];old_d=out.get('downbeats') or [];meter=grid.get('metrical_decode') or {}
     review=review_source_path(source,ffmpeg_executable(ffmpeg),old_b,old_d,out.get('bpm'),source_sha256=source_hash,
-        model_meter_accepted=meter.get('accepted') is True and meter.get('meter')==4,
+        model_meter_accepted=meter.get('accepted') is True and meter.get('meter') in (3,4),
+        beats_per_bar=meter.get('meter'),
         model_duration=float(out.get('duration',out.get('duration_seconds'))))
     diagnostic_keys={'bpm','bpm_before_quantisation_refinement','tempo_inlier_fraction','local_bpm_p05','local_bpm_p95','tempo_method',
         'confidence','regularity','onset_alignment','meter','meter_consistency','timing_jitter_seconds','interval_outlier_fraction',
@@ -723,18 +724,19 @@ def analyze_track(path: str | Path, *, ffmpeg: str = "ffmpeg", cache_dir: str | 
             meter=grid_info.get('metrical_decode') or {}
             with phase('native_onset_grid'):
                 native_review=review_source_path(source,ffmpeg,beats,downbeats,diagnostics.get('bpm'),source_sha256=source_hash,
-                    model_meter_accepted=meter.get('accepted') is True and meter.get('meter')==4,model_duration=duration)
+                    model_meter_accepted=meter.get('accepted') is True and meter.get('meter') in (3,4),
+                    beats_per_bar=meter.get('meter'),model_duration=duration)
                 b,d,grid_info,diagnostics,native_review=apply_model_review(native_review,beats,downbeats,grid_info,diagnostics)
                 beats=np.asarray(b,dtype=float);downbeats=np.asarray(d,dtype=float)
             if native_review.get('auto_applied'):
                 duration=native_review['source_frames']/native_review['source_sample_rate']
             if current():current().count('native_onset_grid_applied' if native_review.get('auto_applied') else 'native_onset_grid_retained_model')
-        elif grid is not None and grid_info.get('human_reviewed') and diagnostics.get('meter_declared')==4:
+        elif grid is not None and grid_info.get('human_reviewed') and diagnostics.get('meter_declared') in (3,4):
             from .native_onset_grid import review_source_path,bind_reviewed_source_clock
             from .execution import phase
             with phase('native_onset_grid_reviewed_equivalence'):
                 native_review=review_source_path(source,ffmpeg,beats,downbeats,diagnostics.get('bpm'),source_sha256=source_hash,
-                    model_meter_accepted=True,model_duration=duration)
+                    model_meter_accepted=True,beats_per_bar=diagnostics['meter_declared'],model_duration=duration)
                 native_review=bind_reviewed_source_clock(native_review,beats,downbeats,grid_info)
             # Never replace the reviewed beat, bar or CUE values. Only an
             # independently equivalent source clock can protect these anchors

@@ -118,7 +118,7 @@ def _repeat(inputs, pair, guide, rate, reach):
                 leading=leading, matches=matches)
 
 
-def recover_fading_repeats(source, drums, events, rate, *, drum_start=0):
+def recover_fading_repeats(source, drums, events, rate, *, drum_start=0, fast=False):
     """Recover only repeated percussion, never revising accepted events."""
     if (not isinstance(rate, (int, np.integer)) or not 16000 <= rate <= 192000
             or not isinstance(drum_start, (int, np.integer)) or drum_start < 0
@@ -129,13 +129,14 @@ def recover_fading_repeats(source, drums, events, rate, *, drum_start=0):
     q = np.array([e["guide"] for e in events])
     if (len(q) < 4 or len(q)%4 or q.dtype.kind not in "iu"
             or q[0] < drum_start or q[-1] >= drum_start+len(drums)
-            or np.any(np.diff(q.astype(np.int64)) < .09*rate)
+            or np.any(np.diff(q.astype(np.int64)) < (.06 if fast else .09)*rate)
             or any(r["slot"] != i for i, r in enumerate(events))):
         raise ValueError("Invalid event clock")
     result = deepcopy(events)
     inputs = ((source, 0), (drums, drum_start))
     for t, event in enumerate(events):
-        if event.get('event') is not None:
+        if (event.get('event') is not None or event.get('clipped') or
+                event.get('locked') or event.get('manual')):
             continue
         guide = int(q[t])
         stride = min(np.diff(q[max(0, t-1):t+2]))
