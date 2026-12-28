@@ -4,7 +4,7 @@ from copy import deepcopy
 import numpy as np
 from .mixing import blend,envelopes,recorded_envelopes
 from .percussion import percussion_gains,verification_components,verify_blended_fronts
-from .transition_quality import TransitionFailure
+from .transition_quality import TransitionFailure, preflight_routing
 from .derived_audio import derived_scope
 
 
@@ -82,6 +82,8 @@ def legacy_mid_alternative(outgoing,incoming,sample_rate,outgoing_warp,incoming_
                 style=style,beat_phase=beat_phase,tonal_conflict=transition.get('frequency_processing',{}).get('tonal_conflict_risk',False),
                 **controls,**percussion_args,**voice)
             candidate={**transition,'frequency_processing':frequency,'mid_energy_mode':mode}
+            preflight_routing(outgoing,incoming,sample_rate,outgoing_warp,incoming_warp,
+                              candidate,style=style,beat_phase=beat_phase)
             gains,_=recorded_envelopes(len(mixed),transition.get('beats',64),candidate,style=style,beat_phase=beat_phase)
             gains=percussion_gains(gains,beat_phase,transition.get('beats',64),percussion_args.get('percussion_policy','shared'))
             components=verification_components(outgoing,incoming,sample_rate,gains,bass_hz=bass_hz,
@@ -136,6 +138,9 @@ def gradual_alternative(outgoing,incoming,sample_rate,outgoing_warp,incoming_war
         components=verification_components(outgoing,incoming,sample_rate,gains,bass_hz=bass_hz,**drum_args)
         candidate={**transition,**selected,'percussion_ownership_policy':'smooth','frequency_processing':frequency}
         try:
+            if quality_check is not None:
+                preflight_routing(outgoing,incoming,sample_rate,outgoing_warp,incoming_warp,
+                                  candidate,style=style,beat_phase=beat_phase)
             mixed,fronts=verify_blended_fronts(mixed,sample_rate,outgoing_warp,incoming_warp,gains,
                 Path(directory)/f'position-{position}',ffmpeg=ffmpeg,components=components,
                 allow_pitch_changing_residual=allow_pitch_changing_residual)
@@ -186,6 +191,13 @@ def whole_spectrum_alternative(outgoing,incoming,sample_rate,outgoing_warp,incom
     original_count=len(recipes);entry_evidence=[deepcopy(getattr(initial_error,'evidence',{}))];entry_report=None
     for number,spec in enumerate(recipes):
         try:
+            if quality_check is not None:
+                # Full-spectrum faders have no signal-dependent mid boost.
+                # Ignore the preceding failed recipe's frequency report.
+                trial = {**transition, 'whole_spectrum_handoff': spec,
+                         'frequency_processing': {}, 'percussion_ownership_policy': 'shared'}
+                preflight_routing(outgoing,incoming,sample_rate,outgoing_warp,incoming_warp,
+                                  trial,style=style,beat_phase=beat_phase)
             mixed,frequency=blend(outgoing,incoming,sample_rate,beats=beats,style=style,
                 beat_phase=beat_phase,whole_spectrum_handoff=spec)
             gains,_=envelopes(len(mixed),beats,style=style,beat_phase=beat_phase,whole_spectrum_handoff=spec)

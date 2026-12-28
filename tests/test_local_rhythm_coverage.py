@@ -26,6 +26,45 @@ def audit(values,style='zhilin',outgoing=None,incoming=None):
         pcm if incoming is None else incoming,sr,style=style,beat_phase=phase)
 
 
+@pytest.mark.parametrize('missing', [range(1,31), range(36,70), range(78,128)])
+def test_before_mix_and_final_gate_use_identical_measurements(missing):
+    from superdj.transition_quality import preflight_decks
+    known = set(range(1,128)) - set(missing)
+    values = fixture(head=known, tail=known)
+    clips,edge,pcm,sr,phase = values
+    untouched = deepcopy((clips,edge))
+    assert preflight_decks(clips,edge) is None
+    with pytest.raises(TransitionFailure) as caught:
+        preflight_decks(clips,edge,signals=(pcm,pcm),sample_rate=sr,
+                        style='zhilin',beat_phase=phase)
+    ev = caught.value.evidence
+    assert ev['local_rhythm_coverage'] == audit(values)
+    assert ev['combined_wave_checked'] is False and ev['timing_gate_relaxed'] is False
+    assert (clips,edge) == untouched
+
+
+def test_before_mix_global_failure_never_needs_percussion_or_energy():
+    from superdj.transition_quality import preflight_decks
+    clips,edge,*_ = fixture(head={3,11,25})
+    with pytest.raises(TransitionFailure) as caught:
+        preflight_decks(clips,edge)
+    assert caught.value.evidence['failed_track'] == 'b'
+    assert caught.value.evidence['failed_roles'] == ['head']
+    assert 'energy' not in caught.value.evidence
+    assert 'local_rhythm_coverage' not in caught.value.evidence
+    with pytest.raises(ValueError,match='declared decks'):
+        preflight_decks(clips[::-1],edge)
+
+
+def test_route_screen_does_not_authorize_a_failed_actual_wave():
+    from superdj.transition_quality import preflight_routing
+    clips,edge,pcm,sr,phase = fixture()
+    preflight_routing(pcm,pcm,sr,clips[0]['warp'],clips[1]['warp'],edge,
+                      style='zhilin',beat_phase=phase)
+    with pytest.raises(TransitionFailure,match='sustained energy loss'):
+        verify_overlap(pcm,pcm,pcm*0,sr,clips,edge,style='zhilin',beat_phase=phase)
+
+
 def test_reported_late_35_matches_cannot_certify_first_87_unknown_beats():
     # Same anonymous coverage pattern as the complained-about real overlap.
     known=set(range(88,128))-{103,116,117,118,119}
@@ -49,20 +88,6 @@ def test_good_events_elsewhere_never_hide_an_audible_local_gap(role,missing):
     assert not report['passed']
     failed=[r['role']for r in report['decks']if not r['sufficient_for_automatic_window']]
     assert role in failed
-
-
-def test_reported_ten_beat_opening_gap_cannot_hide_behind_good_total_coverage():
-    # Anonymous beat indices from the reviewed incoming track 44. Many later
-    # matches must not certify ten consecutive unknown early attacks.
-    missing=set(range(5,15))|{31}
-    values=fixture(head=set(range(1,128))-missing)
-    clips,edge,*_=values
-    assert reliability(clips,edge)['passed']
-    report=audit(values)
-    head=next(d for d in report['decks']if d['role']=='head')
-    assert not report['passed']and not head['sufficient_for_automatic_window']
-    assert head['longest_unverified_audible_beats']==10
-    assert set(range(5,15))<=set(head['unverified_audible_beat_indices'])
 
 
 @pytest.mark.parametrize('style',['default','zhilin'])
@@ -145,3 +170,17 @@ def test_local_guard_code_changes_invalidate_cached_overlap_checks(tmp_path):
     before=stage_fingerprint('overlap',source=tmp_path)
     module.write_text('def verify_overlap():return 2\n')
     assert stage_fingerprint('overlap',source=tmp_path)!=before
+
+
+def test_reported_ten_beat_opening_gap_cannot_hide_behind_good_total_coverage():
+    # Anonymous beat indices from the reviewed incoming track 44. Many later
+    # matches must not certify ten consecutive unknown early attacks.
+    missing=set(range(5,15))|{31}
+    values=fixture(head=set(range(1,128))-missing)
+    clips,edge,*_=values
+    assert reliability(clips,edge)['passed']
+    report=audit(values)
+    head=next(d for d in report['decks']if d['role']=='head')
+    assert not report['passed']and not head['sufficient_for_automatic_window']
+    assert head['longest_unverified_audible_beats']==10
+    assert set(range(5,15))<=set(head['unverified_audible_beat_indices'])

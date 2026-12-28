@@ -132,3 +132,5 @@ Use `superdj resource-mode on|status|off|restore` for the opt-in portable backgr
 
 
 For difficult source-only attack failures, use the bounded recovery workflow in [acoustic-sync.md](references/acoustic-sync.md): retain successful defaults, test supported per-source pitch-preserving profiles, and consider a still-gradual 16-bar automatic overlap before accepting needless short play. Preserve explicit user locks and all diagnostics; revalidate the actual source, shared-clock blend, set-wide chapter pacing and complete export. Never certify a candidate by dropping required attack evidence.
+
+For a missing or displaced strike, follow [the native pulse check](references/native-pulse-check.md). Measure all four subdivisions of each quarter on the original stereo clock. Keep coverage, timing repeatability, successful transfer and audibility separate. Use the shared-clock forecast to inspect risky cells before stretching. Never treat a repeated texture, an interpolated guide or a predicted time as an independently detected hit. Keep the approved projects, source files and final acceptance tests intact.

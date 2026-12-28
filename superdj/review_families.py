@@ -50,12 +50,12 @@ def _mapmany(tapes,ref,reach,rate):
     std=np.maximum(np.median(np.abs(score-median[:,None]),axis=1)*1.483,1.e-5)
     return np.stack([peak-reach,best,best-other,(best-median)/std],axis=1)
 
-def _family(raw,isolated,indices,needed,window,rate):
+def _family(raw,isolated,indices,needed,window,rate, *, beats_per_bar=4):
     hits=defaultdict(list)
     m=raw.shape[1]//2
     reach=round(.012*rate)
     for idx,track in enumerate(isolated):
-        neigh=np.flatnonzero(needed & (indices//16!=indices[idx]//16))
+        neigh=np.flatnonzero(needed & (indices//(4 * beats_per_bar)!=indices[idx]//(4 * beats_per_bar)))
         if not len(neigh):continue
         references=_bursts(track,window,rate)
         for off,contrast,level in references:
@@ -95,7 +95,7 @@ def _family(raw,isolated,indices,needed,window,rate):
                         zscore=float(proof[:,:,3].min()),rise=contrast,level=level))
     return hits
 
-def _families(z,x,ticks,accepted,rate,start,band,view="stereo"):
+def _families(z,x,ticks,accepted,rate,start,band,view="stereo", *, beats_per_bar=4):
     pad=round(.125*rate)
     window=min(round(.062*rate),int(.44*min(np.diff(ticks))))
     out={}
@@ -110,17 +110,17 @@ def _families(z,x,ticks,accepted,rate,start,band,view="stereo"):
             if view=="mid": b=b.mean(axis=2,keepdims=True)
             if view=="side": b=np.diff(b,axis=2)*.5
             patches.append(sosfiltfilt(_sos(rate,*band),b,axis=1))
-        out.update(_family(*patches,idx,~accepted[idx],window,rate))
+        out.update(_family(*patches,idx,~accepted[idx],window,rate, beats_per_bar=beats_per_bar))
     return out
 
-def _coherent(group,rate):
+def _coherent(group,rate, *, beats_per_bar=4):
     """Each other bar can support the estimate only once, across all channels."""
     votes=[]
     for entry in group:
         near=[r for r in group if abs(r["offset"]-entry["offset"])<=.0007*rate]
         support={}
         for r in sorted(near,key=lambda q:q["corr"]):
-            support[r["peer"]//16]=r
+            support[r["peer"]//(4 * beats_per_bar)]=r
         if len(support)<2:
             continue
         # Count independent bars first. Rank nearby alternatives by the
@@ -141,18 +141,19 @@ def _coherent(group,rate):
     winner=min(hits,key=lambda h:(abs(h["offset"]-at),-h["corr"]))
     return dict(offset=winner["offset"],method="band_repeat",peers=count,proof=hits)
 
-def _gather(z,x,ticks,accepted,rate,start):
+def _gather(z,x,ticks,accepted,rate,start, *, beats_per_bar=4):
     motifs=defaultdict(list)
     for lo,hi in [(4000,8000),(1500,4000),(8000,16000)]:
         if lo>=rate*.4:continue
         band=(lo,min(hi,rate*.45))
         for view in ('stereo','mid','side'):
-            hits=_families(z,x,ticks,accepted,rate,start,band,view)
+            hits=_families(z,x,ticks,accepted,rate,start,band,view, beats_per_bar=beats_per_bar)
             for idx,entries in hits.items():
                 motifs[idx].extend(dict(r,band=band,view=view) for r in entries)
     return motifs
 
-def recover_families(source, drums, observations, rate, *, drum_start=0):
+def recover_families(source, drums, observations, rate, *, drum_start=0, beats_per_bar=4,
+                     fast=False):
     """Recover high-frequency arrivals using held-out stereo and drum data.
 
     The reference is a rising and then decaying pulse in another bar.
@@ -160,6 +161,8 @@ def recover_families(source, drums, observations, rate, *, drum_start=0):
     peak, a local attack and a second witness from a different bar.
     Only unobserved cells are eligible. Never infer an onset by phase.
     """
+    if beats_per_bar not in (3, 4) or not isinstance(beats_per_bar, (int, np.integer)):
+        raise ValueError("Expected 3 or 4 quarters per bar")
     result=deepcopy(observations)
     ticks=np.asarray([r["guide"] for r in result])
     if (not isinstance(rate,(int,np.integer)) or not 16000<=rate<=192000
@@ -170,24 +173,26 @@ def recover_families(source, drums, observations, rate, *, drum_start=0):
             or ticks.dtype.kind not in "iu" or len(ticks)<4 or len(ticks)%4
             or any(r["slot"]!=i for i,r in enumerate(result))
             or ticks[0]<drum_start or ticks[-1]>=len(drums)+drum_start
-            or np.any(np.diff(ticks.astype(np.int64))<rate*.09)):
+            or np.any(np.diff(ticks.astype(np.int64))<rate*(.06 if fast else .09))):
         raise ValueError("Inconsistent beat evidence for repeat search")
     ticks=ticks.astype(np.int64)
-    accepted=np.array([r['event']is not None for r in result])
+    accepted=np.array([r['event'] is not None or bool(r.get('clipped') or
+                       r.get('locked') or r.get('manual')) for r in result])
     if accepted.all() or len(ticks)<=32:
         return result
     # Limit work to short overlapping spans of bars on long tracks.
-    for begin in range(0,len(ticks),256):
-        lo=max(0,begin-64)
-        hi=min(len(ticks),begin+320)
+    block = 64 * beats_per_bar
+    for begin in range(0,len(ticks),block):
+        lo=max(0,begin-block//4)
+        hi=min(len(ticks),begin+block+block//4)
         selected=accepted[lo:hi].copy()
         selected[:begin-lo]=True
-        selected[begin-lo+256:]=True
-        groups=_gather(source,drums,ticks[lo:hi],selected,rate,drum_start)
+        selected[begin-lo+block:]=True
+        groups=_gather(source,drums,ticks[lo:hi],selected,rate,drum_start, beats_per_bar=beats_per_bar)
         for i,group in groups.items():
             for match in group:
                 match['peer']+=lo
-            event=_coherent(group,rate)
+            event=_coherent(group,rate, beats_per_bar=beats_per_bar)
             if event:
                 row=result[lo+i]
                 assert row["event"]is None

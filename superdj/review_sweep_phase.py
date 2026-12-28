@@ -22,7 +22,7 @@ def _matches(windows, rate):
     return np.stack(peaks, axis=1)
 
 
-def _agreement(raw, isolated, indices, rate):
+def _agreement(raw, isolated, indices, rate, *, beats_per_bar=4):
     """Require support across bars, windows and both signals.
 
     Each peer is tested as a possible translation of the target, hence
@@ -40,7 +40,7 @@ def _agreement(raw, isolated, indices, rate):
         return None
     centre = np.median(left[ok])
     near = ok[abs(left[ok]-centre) <= .0008 * rate]
-    bars = {indices[k] // 16 for k in near}
+    bars = {indices[k] //(4 * beats_per_bar) for k in near}
     if len(bars) < 3 or len(near) < max(8, .7 * len(ok)):
         return None
     if (abs(centre) > .003 * rate or
@@ -55,13 +55,15 @@ def _agreement(raw, isolated, indices, rate):
                 raw=raw[k, :, :3].tolist(), isolated=isolated[k, :, :3].tolist())
 
 
-def refine_sweep_phase(source, drums, observations, rate, *, drum_start=0):
+def refine_sweep_phase(source, drums, observations, rate, *, drum_start=0, beats_per_bar=4):
     """Refine existing 'sweep' detections without adding hits or changing clicks.
 
     Use an immutable bank of nearby measured attacks, excluding the target
     bar. No tempo interpolation, grid-distance ranking or fabricated samples.
     Outputs refer to the untrimmed source. Only accepted sweeps are eligible.
     """
+    if beats_per_bar not in (3, 4) or not isinstance(beats_per_bar, (int, np.integer)):
+        raise ValueError("Expected 3 or 4 quarters per bar")
     if (not isinstance(rate, (int, np.integer)) or not 16000 <= rate <= 192000
             or not isinstance(drum_start, (int, np.integer)) or drum_start < 0
             or drum_start + len(drums) > len(source)
@@ -98,13 +100,13 @@ def refine_sweep_phase(source, drums, observations, rate, *, drum_start=0):
 
     for pos, i in enumerate(candidates):
         local = candidates[max(0, pos-44):pos+45]
-        other = [k for k in local if k//16 != i//16 and k % 4 == i % 4]
+        other = [k for k in local if k//(4 * beats_per_bar) != i//(4 * beats_per_bar) and k % 4 == i % 4]
         other = sorted(other, key=lambda k: (abs(k-i), k))[:28]
-        if len(other) < 8 or len({k//16 for k in other}) < 3:
+        if len(other) < 8 or len({k//(4 * beats_per_bar) for k in other}) < 3:
             continue
         hits = [_matches(np.stack(parts), rate)
                 for parts in zip(*(patches(k) for k in [i, *other]))]
-        proof = _agreement(*hits, other, rate)
+        proof = _agreement(*hits, other, rate, beats_per_bar=beats_per_bar)
         if proof is None:
             continue
         entry = result[i]

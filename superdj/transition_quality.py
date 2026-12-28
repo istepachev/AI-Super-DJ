@@ -88,15 +88,16 @@ def audit_vocals(outgoing, incoming, mixed, sample_rate, vocal_out, vocal_in, tr
 
 
 def reliability(clips, transition):
+    from .pulse_preflight import coverage_floor
     rows = []
     for clip, role in zip(clips, ('tail', 'head')):
         final = (clip.get('warp') or {}).get('post_render_transient_audit', {}).get('final', {})
-        recognized = {p['beat'] for p in final.get('measured', []) if p.get('role') == role}
-        unknown = {p['beat'] for p in final.get('unverified', []) if p.get('role') == role} - recognized
+        recognized = {p['beat'] for p in final.get('measured', []) if p.get('role') == role and not p.get('witness_only')}
+        unknown = {p['beat'] for p in final.get('unverified', []) if p.get('role') == role and not p.get('witness_only')} - recognized
         total = len(recognized | unknown)
         rows.append({'id': clip['id'], 'role': role, 'recognized_beats': len(recognized),
             'unknown_beats': len(unknown), 'coverage_fraction': len(recognized)/total if total else None,
-            'sufficient_for_automatic_window': not total or total<32 or len(recognized)>=max(8, .25*total)})
+            'sufficient_for_automatic_window': len(recognized) >= coverage_floor(total)})
     return {'passed': all(row['sufficient_for_automatic_window'] for row in rows), 'decks': rows,
         'musical_quality_probability': None, 'human_report_required': False,
         'scope': 'recognition coverage, not certification of unknown figures'}
@@ -130,11 +131,13 @@ def local_reliability(clips, transition, outgoing, incoming, sample_rate, *, sty
     if transition.get('whole_spectrum_handoff') is None:
         gains=percussion_gains(gains,beat_phase,count,transition.get('percussion_ownership_policy','shared'))
     indices=np.clip(np.rint(frames).astype(int),0,len(outgoing)-1)
-    width=min(16,int(count));starts=sorted(set([*range(0,count-width+1,4),count-width]))
+    from .pulse_preflight import local_counts, local_passed
+    width=min(16,int(count))
     rows=[]
     for clip,role,audio,side in zip(clips,('tail','head'),(outgoing,incoming),('out','in')):
         final=(clip.get('warp') or {}).get('post_render_transient_audit',{}).get('final',{})
         recognized={int(p['beat']) for p in final.get('measured',[]) if p.get('role')==role
+            and not p.get('witness_only')
             and isinstance(p.get('beat'),(int,np.integer)) and 0<p['beat']<count
             and isinstance(p.get('delay_seconds'),(int,float,np.integer,np.floating))
             and np.isfinite(p['delay_seconds']) and abs(p['delay_seconds'])<=.003+1e-12}
@@ -146,19 +149,12 @@ def local_reliability(clips, transition, outgoing, incoming, sample_rate, *, sty
             powers.append(float(np.mean(block*block,dtype=np.float64)) if len(block) else 0.)
         quiet_floor=max(1e-12,max(powers,default=0.)*1e-4)
         audible={i for i in range(1,count) if audible_gain[i]>=.05 and powers[i]>quiet_floor}
-        unknown=audible-recognized;longest=run=0
-        for i in range(1,count):
-            run=run+1 if i in unknown else 0;longest=max(longest,run)
-        windows=[]
-        for first in starts:
-            active=audible.intersection(range(first,first+width))
-            if len(active)<4:continue
-            known=active & recognized;required=max(2,int(np.ceil(.25*len(active))))
-            windows.append({'start_beat':first,'end_beat':first+width,
-                'start_seconds':float(frames[first]/sample_rate),'end_seconds':float(frames[first+width]/sample_rate),
-                'audible_beats':len(active),'recognized_beats':len(known),'required_recognized_beats':required,
-                'passed':len(known)>=required})
-        passed=all(w['passed']for w in windows) and longest<=8 and (not audible or bool(audible & recognized))
+        unknown=audible-recognized
+        longest,windows=local_counts(count,audible,recognized)
+        for window in windows:
+            window.update(start_seconds=float(frames[window['start_beat']]/sample_rate),
+                          end_seconds=float(frames[window['end_beat']]/sample_rate))
+        passed=local_passed(len(audible),len(audible & recognized),longest,windows)
         rows.append({'id':clip['id'],'role':role,'sufficient_for_automatic_window':passed,
             'audible_beats':len(audible),'recognized_audible_beats':len(audible & recognized),
             'longest_unverified_audible_beats':longest,'maximum_unverified_audible_beats':8,
@@ -186,6 +182,48 @@ def coverage_failure_context(report, transition):
         return {}
     return {'failed_track':identity,'failed_roles':[role],
         'failure_ownership_scope':'single failed rendered rhythm-coverage view; energy and vocal checks remain independent'}
+
+
+def preflight_decks(clips, transition, *, signals=None, sample_rate=None, style='default',
+                    beat_phase=None):
+    """Test frozen observations before paying for another mixed-wave analysis.
+
+    The global count is invariant to any routing. Local coverage is valid only
+    for these two exact deck buffers with this particular effective routing.
+    An alternative route must recompute it. No preflight certifies the mix.
+    """
+    if transition.get('tempo_technique') != 'shared_phase_sync':
+        return
+    if len(clips) != 2 or [c['id'] for c in clips] != [transition['from'], transition['to']]:
+        raise ValueError('Coverage preflight requires both declared decks in order')
+    coverage = reliability(clips, transition)
+    report = {'stage': 'timed decks before combined front analysis', 'reliability': coverage,
+              'combined_wave_checked': False, 'timing_gate_relaxed': False}
+    reasons = []
+    if not coverage['passed']:
+        reasons.append('insufficient recognized rhythm coverage')
+    if signals is not None:
+        outgoing, incoming = signals
+        local = local_reliability(clips, transition, outgoing, incoming, sample_rate,
+                                  style=style, beat_phase=beat_phase)
+        report['local_rhythm_coverage'] = local
+        if not local['passed']:
+            reasons.append('insufficient local rhythm coverage')
+    if reasons:
+        report.update(coverage_failure_context(report, transition))
+        report['passed'] = False
+        raise TransitionFailure(transition['from'], transition['to'], '; '.join(reasons), report)
+
+
+def preflight_routing(outgoing, incoming, sample_rate, outgoing_warp, incoming_warp,
+                      transition, *, style, beat_phase):
+    """Screen a single route, leaving other soft handoffs available."""
+    if transition.get('tempo_technique') != 'shared_phase_sync':
+        return
+    clips = [{'id': transition['from'], 'warp': outgoing_warp},
+             {'id': transition['to'], 'warp': incoming_warp}]
+    preflight_decks(clips, transition, signals=(outgoing, incoming),
+                    sample_rate=sample_rate, style=style, beat_phase=beat_phase)
 
 
 def verify_overlap(outgoing, incoming, mixed, sample_rate, clips, transition, *, vocal_out=None,

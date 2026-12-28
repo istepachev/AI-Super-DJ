@@ -120,15 +120,17 @@ def _pick(t, banks, lookup, rows, rate):
     return pick
 
 
-def refine_bar_repeats(source, drums, events, rate, *, drum_start=0):
+def refine_bar_repeats(source, drums, events, rate, *, drum_start=0, beats_per_bar=4):
     """Use only other bars. Do not move clip boundaries or previous refinements."""
+    if beats_per_bar not in (3, 4) or not isinstance(beats_per_bar, (int, np.integer)):
+        raise ValueError("Expected 3 or 4 quarters per bar")
     _validate(source, drums, events, rate, drum_start)
     result = deepcopy(events)
     pad, width = round(.052 * rate), round(.042 * rate)
     band_list = ((550, 1900), (1900, 4500), (4500, min(13500, .45 * rate)))
     proposals = {}
-    for position in range(16):
-        slots = [t for t in range(position, len(events), 16)
+    for position in range(4 * beats_per_bar):
+        slots = [t for t in range(position, len(events), 4 * beats_per_bar)
                  if events[t].get('event') and not events[t].get('clipped')
                  and pad <= events[t]['frame'] - drum_start <= len(drums) - pad]
         if len(slots) < 7:
@@ -166,8 +168,10 @@ def refine_bar_repeats(source, drums, events, rate, *, drum_start=0):
     return result
 
 
-def verify_bar_repeats(before, after, rows, rate):
+def verify_bar_repeats(before, after, rows, rate, *, beats_per_bar=4):
     """Remeasure on decoded stereo, with shorter windows in both bands."""
+    if beats_per_bar not in (3, 4) or not isinstance(beats_per_bar, (int, np.integer)):
+        raise ValueError("Expected 3 or 4 quarters per bar")
     if (not isinstance(rate, (int, np.integer)) or not 16000 <= rate <= 192000
             or before.shape != after.shape or before.ndim != 2 or before.shape[1] != 2
             or any(x.dtype.kind != 'f' or not np.isfinite(x).all() for x in (before, after))):
@@ -180,13 +184,13 @@ def verify_bar_repeats(before, after, rows, rate):
         used = {h['peer'] for h in vote['training']}
         if (t in used or len(proof['bands']) != 2 or proof['bands'][0][1] > proof['bands'][1][0]
                 or rows[t]['frame'] != proof['original_frame'] + proof['shift']
-                or len(used) < 2 or any(u in changed or u % 16 != t % 16
+                or len(used) < 2 or any(u in changed or u %(4 * beats_per_bar) != t %(4 * beats_per_bar)
                                         or not 0 <= u < len(rows) for u in used)):
             raise ValueError("Invalid bar fit")
         checks = []
         for item in vote['validation']:
             u = item['peer']
-            if (u in changed or u in used or u % 16 != t % 16 or not 0 <= u < len(rows)
+            if (u in changed or u in used or u %(4 * beats_per_bar) != t %(4 * beats_per_bar) or not 0 <= u < len(rows)
                     or rows[u]['role'] != 'drum'):
                 raise ValueError("Invalid validation reference")
             used.add(u)

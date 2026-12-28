@@ -51,8 +51,11 @@ def _direct_energy(bands, rate, search):
         floor = np.maximum(1.e-10, after.max(axis=0)*.002)
         gain = 10*np.log10((after+floor)/(before+floor))
         windows.append((gain, after, before))
-    growth = np.median([w[0] for w in windows], axis=0)
-    levels = np.median([w[1] for w in windows], axis=0)
+    def median3(a, b, c):
+        return np.maximum(np.minimum(a, b), np.minimum(np.maximum(a, b), c))
+
+    growth = median3(*(w[0] for w in windows))
+    levels = median3(*(w[1] for w in windows))
     db = 10*np.log10(np.maximum(1.e-14, levels))
     weights = np.clip((db+70)/17, 0, 1)
     bright = np.maximum(0, np.minimum(18, growth-2))*weights
@@ -90,18 +93,68 @@ def _direct_energy(bands, rate, search):
 
 def _recurrence_view(z, q, rate, limit=.062):
     radius = round(limit*rate)
-    patches = np.array([z[at-radius:at+radius] for at in q], dtype=np.float64)
+    patches = np.array([z[at-radius:at+radius] for at in q], dtype=np.float64).mean(axis=2)
     return np.stack([sosfiltfilt(butter(3, fs=rate, Wn=f, btype="bandpass", output="sos"),
-                                 patches.mean(axis=2), axis=1)
+                                 patches, axis=1)
                      for f in ((105, 520), (460, 2100), (1700, 5450))], axis=2)
+
+
+def _normalised_bars(view, rate):
+    m, ms = view.shape[1]//2, rate/1000
+    rows = view[:, m-round(15*ms):m+round(18*ms)]
+    level = np.sqrt(np.mean(rows**2, axis=1, keepdims=True)).clip(1.e-6)
+    return view/level
+
+
+def _held_out_profiles(views, bars, rate):
+    """Leave the measured bar out of every median, including partial bars.
+
+    Deleting m rows advances a median rank by at most m places. Select
+    that short central range once. In each bin, removing a row at or
+    below the candidate advances the rank by one. Once a larger row is
+    reached the remaining (sorted) rows can no longer affect that rank.
+    Tied values are interchangeable. No peer contributes to its own test.
+    """
+    ids, counts = np.unique(bars, return_counts=True)
+    n = len(views)
+    m = int(max(counts, default=0))
+    if n < 24 or m > 4:
+        for bar, size in zip(ids, counts):
+            if n-size >= 12:
+                peers = bars != bar
+                yield peers, _reference(views[peers], rate)
+        return
+    work = _normalised_bars(views, rate)
+    lo = (n-m-1)//2
+    hi = (n+m)//2
+    mid = np.partition(work, np.arange(lo, hi+1), axis=0)[lo:hi+1].copy()
+    for bar, size in zip(ids, counts):
+        peers = bars != bar
+        held = np.sort(work[~peers], axis=0)
+
+        def pick(rank):
+            base = rank-lo
+            value = mid[base]
+            active = True
+            for k, v in enumerate(held):
+                active = active & (v <= value)
+                value = np.where(active, mid[base+k+1], value)
+            return value
+
+        total = n-int(size)
+        estimate = pick((total-1)//2)
+        if total % 2 == 0:
+            estimate = (estimate + pick(total//2))*.5
+        yield peers, _transient(estimate, rate)
 
 
 def _reference(view, rate):
     """Separate the common short transient from a bed that differs across bars."""
-    m, ms = view.shape[1]//2, rate/1000
-    rows = view[:, m-round(15*ms):m+round(18*ms)]
-    level = np.sqrt(np.mean(rows**2, axis=1, keepdims=True)).clip(1.e-6)
-    profile = np.median(view/level, axis=0)
+    return _transient(np.median(_normalised_bars(view, rate), axis=0), rate)
+
+
+def _transient(profile, rate):
+    m, ms = len(profile)//2, rate/1000
     # The reference has no timing authority unless the actual sound rises.
     patch = profile[m-round(ms*22):m+round(ms*22)]
     power = np.mean(patch[:, 1:]**2, axis=1)
@@ -176,20 +229,16 @@ def _attack_evidence(template, view, center, at, rate):
                 local_correlation=float(max(corr[active])))
 
 
-def _repeated_events(source, centers, rate, views=None, *, beat_indices=None):
+def _repeated_events(source, centers, rate, views=None, *, beat_indices=None, beats_per_bar=4):
     """Hold out an entire bar. Learn the common onset only from the other bars."""
     views = _recurrence_view(source, centers, rate) if views is None else views
     if beat_indices is None:
         beat_indices = np.arange(len(centers))
-    bars = np.asarray(beat_indices)//4
+    bars = np.asarray(beat_indices)//beats_per_bar
     if bars.shape != (len(centers),):
         raise ValueError("Inconsistent original beat indices")
     events = {}
-    for bar in np.unique(bars):
-        peers = bars != bar
-        if np.count_nonzero(peers)<12:
-            continue
-        profile = _reference(views[peers],rate)
+    for peers, profile in _held_out_profiles(views, bars, rate):
         if profile is None:
             continue
         center, template, gain = profile
@@ -216,32 +265,45 @@ def decisive(events,rate):
                         e["view"]!=event["view"] and e["strength"]>=6)>=1):
             return dict(event,method="multiband")
 
-def _check_inputs(audio, ticks, rate):
+def _check_inputs(audio, ticks, rate, *, fast=False):
     positions = np.asarray(ticks)
     if (not isinstance(rate, (int, np.integer)) or not 16000 <= rate <= 192000 or
             audio.ndim != 2 or audio.shape[1] != 2 or audio.dtype.kind != 'f' or
             not np.isfinite(audio).all() or positions.dtype.kind not in 'iu' or
             positions.ndim != 1 or not len(positions) or len(positions)%4 or
             positions[0] < 0 or positions[-1] >= len(audio) or
-            np.any(np.diff(positions.astype(np.int64)) < .09*rate)):
+            np.any(np.diff(positions.astype(np.int64)) < (.060 if fast else .090)*rate)):
         raise ValueError("Invalid stereo source or sixteenth-note clock")
     return positions.astype(np.int64)
 
 
-def measure_native(audio, ticks, rate):
+def measure_native(audio, ticks, rate, *, beats_per_bar=4, fast=False, direct_mask=None):
     """Find onsets in uncut PCM. Supply 4 cells per beat, without the end.
 
     The expected times are only search centres. The measured frame can
-    precede the proposed trim. Repeated transients require an independently
+    precede the proposed trim. An optional direct_mask limits work to
+    individual observations. This mode never learns a recurring pattern from
+    a selected subset. Repeated transients require an independently
     observed rise on other bars and two unique waveform matches here.
     """
-    ticks = _check_inputs(audio, ticks, rate)
+    if beats_per_bar not in (3, 4) or not isinstance(beats_per_bar, (int, np.integer)):
+        raise ValueError("Expected 3 or 4 quarters per bar")
+    ticks = _check_inputs(audio, ticks, rate, fast=fast)
     radius = round(.100*rate)
     search = round(.035*rate)
+    if fast:
+        search = min(search, int(.42*min(np.diff(ticks))))
     result = [dict(slot=i, guide=int(t), event=None, reason="boundary")
               for i,t in enumerate(ticks)]
     interior = (ticks >= radius) & (ticks+radius <= len(audio))
-    for phase in range(4):
+    if direct_mask is not None:
+        selected = np.asarray(direct_mask)
+        if selected.shape != interior.shape or selected.dtype.kind != 'b':
+            raise ValueError("A direct mask needs one boolean per slot")
+        interior &= selected
+        for i in np.flatnonzero(~selected):
+            result[i]["reason"] = "not_examined"
+    for phase in range(4) if direct_mask is None else ():
         selected = np.arange(phase, len(ticks), 4)
         # A cut at sample zero must not turn off the detector for all
         # the following beats. Keep the original bar numbers even when
@@ -249,9 +311,10 @@ def measure_native(audio, ticks, rate):
         selected = selected[interior[selected]]
         if len(selected) < 13:
             continue
-        for j,r in _repeated_events(audio,ticks[selected],rate,beat_indices=selected//4).items():
+        for j,r in _repeated_events(audio,ticks[selected],rate,beat_indices=selected//4, beats_per_bar=beats_per_bar).items():
             i = int(selected[j])
-            result[i].update(event=r,reason="recurrent")
+            if not fast or abs(r["offset"]) < search:
+                result[i].update(event=r,reason="recurrent")
     for i in np.flatnonzero(interior):
         t=int(ticks[i])
         row=result[i]

@@ -6,7 +6,7 @@ from .review_percussion import _repeated_events, direct, decisive
 from .review_witness import support
 
 
-def _recurring_cores(source, drums, ticks, rate, drum_start):
+def _recurring_cores(source, drums, ticks, rate, drum_start, *, beats_per_bar=4):
     """Two cross-bar searches must separately locate the same transient.
 
     Beat phase is a veto against cycle slips. Never put the median on
@@ -16,13 +16,13 @@ def _recurring_cores(source, drums, ticks, rate, drum_start):
                            & (ticks - drum_start + rate*.100 <= len(drums)))
     if len(valid) < 13:
         return {}
-    a = _repeated_events(source, ticks[valid], rate, beat_indices=valid)
-    b = _repeated_events(drums, ticks[valid]-drum_start, rate, beat_indices=valid)
+    a = _repeated_events(source, ticks[valid], rate, beat_indices=valid, beats_per_bar=beats_per_bar)
+    b = _repeated_events(drums, ticks[valid]-drum_start, rate, beat_indices=valid, beats_per_bar=beats_per_bar)
     points = {int(valid[k]): (a[k], b[k]) for k in a.keys() & b.keys()
               if abs(a[k]['offset']-b[k]['offset']) <= rate*.0005}
     found = {}
     for i, (raw, isolated) in points.items():
-        peers = [r['offset'] for j,(r,_) in points.items() if i//4!=j//4]
+        peers = [r['offset'] for j,(r,_) in points.items() if i//beats_per_bar!=j//beats_per_bar]
         if len(peers) < 8:
             continue
         offset = raw["offset"]
@@ -62,14 +62,16 @@ def _clipped_peak(drums, center, previous, rate, spacing):
         return dict(method="extended_edge",offset=hit["offset"],isolated=hit)
 
 
-def refine_events(source, drums, raw, percussion, observations, rate, *, drum_start=0):
+def refine_events(source, drums, raw, percussion, observations, rate, *, drum_start=0, beats_per_bar=4):
     """Use the percussion and master waveforms together for close neighbours."""
+    if beats_per_bar not in (3, 4) or not isinstance(beats_per_bar, (int, np.integer)):
+        raise ValueError("Expected 3 or 4 quarters per bar")
     result = deepcopy(observations)
     ticks = np.array([r['guide'] for r in result],dtype=int)
     if (len(raw)!=len(ticks) or len(percussion)!=len(ticks) or len(ticks)%4
             or len(ticks)<4 or np.any(np.diff(ticks)<rate*.09)):
         raise ValueError("Invalid refinement clock")
-    cores = _recurring_cores(source,drums,ticks[::4],rate,drum_start)
+    cores = _recurring_cores(source,drums,ticks[::4],rate,drum_start, beats_per_bar=beats_per_bar)
     width=round(.050*rate)
     for i,obs in enumerate(result):
         if raw[i]["guide"] != obs["guide"] or percussion[i]["guide"]+drum_start != obs["guide"]:

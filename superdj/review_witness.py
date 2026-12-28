@@ -157,7 +157,7 @@ def _validate_row(raw, percussive):
             raise ValueError("Invalid raw observation")
 
 
-def fuse_observations(source, drums, raw, percussive, rate, *, drum_start=0):
+def fuse_observations(source, drums, raw, percussive, rate, *, drum_start=0, fast=False):
     """Require an aligned microphone waveform behind every drum-layer time.
 
     Both sets of observations must have been measured on the supplied arrays.
@@ -174,6 +174,10 @@ def fuse_observations(source, drums, raw, percussive, rate, *, drum_start=0):
                 or not np.isfinite(audio).all()):
             raise ValueError("Need finite stereo audio")
     half=round(.150*rate)
+    reach = round(.035*rate)
+    if fast:
+        spacing = min(int(y["guide"])-int(x["guide"]) for x,y in zip(raw,raw[1:]))
+        reach = min(reach, int(.42*spacing))
     span=round(.050*rate)
     out=[]
     for i,(r,d) in enumerate(zip(raw,percussive)):
@@ -181,14 +185,18 @@ def fuse_observations(source, drums, raw, percussive, rate, *, drum_start=0):
         c=r["guide"]
         k=d["guide"]
         if (c!=k+drum_start or i!=r["slot"] or
-                (i>0 and c-raw[i-1]["guide"]<.09*rate)):
+                (i>0 and int(c)-int(raw[i-1]["guide"])<(.06 if fast else .09)*rate)):
             raise ValueError("Analysis positions disagree")
         row=dict(slot=i,guide=c,event=None,reason="boundary")
         out.append(row)
+        if r.get("reason") == "not_examined" or d.get("reason") == "not_examined":
+            row["reason"] = "not_examined"
+            continue
         if k<half or k+half>len(drums):
             continue
         a,b=source[c-half:c+half],drums[k-half:k+half]
-        energy=b[half-round(.035*rate):half+round(.066*rate)].astype(float)**2
+        end = reach if fast else round(.066*rate)
+        energy=b[half-reach:half+end].astype(float)**2
         w=round(rate*.001)
         peak=np.mean(energy[:len(energy)//w*w].reshape(-1,w*2),axis=1).max()
         row["drum_peak_db"]=float(10*np.log10(max(1e-14,peak)))
@@ -225,7 +233,18 @@ def fuse_observations(source, drums, raw, percussive, rate, *, drum_start=0):
             pulse = _body(a,b,rate)
             if pulse:
                 chosen = pulse
-        if chosen:
+        if chosen and (not fast or abs(chosen["offset"]) < reach):
+            # A zero-phase filter can precede the first physical sample.
+            # Only update a point inside *joint* digital silence.
+            at = half + chosen["offset"]
+            if not a[at].any() and not b[at].any():
+                from .pulse_audit import _edge
+                stop = min(half+reach, at+round(.004*rate)+1)
+                left = _edge(a, rate, at, stop)
+                right = _edge(b, rate, at, stop)
+                if len(left) == 1 and left == right:
+                    chosen = dict(chosen, filtered_offset=chosen["offset"],
+                                  offset=left[0]-half, physical_start=True)
             row.update(event=chosen,reason=chosen["method"],frame=c+chosen["offset"])
         else:
             row["reason"]="no_verified_rise"
