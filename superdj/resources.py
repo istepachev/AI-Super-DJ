@@ -234,10 +234,14 @@ def preflight(files, *, output, scratch=None, cache=None, jobs=None, cpu_jobs=No
     active = current()
     estimate = int(source_pcm*4+rendered_pcm*10)
     if rolling_storage and len(files) > 1:
-        largest_pcm = max(duration for duration, _ in rows)*rate*8
-        # Source stems, the accumulating premix and one pair's working PCM
-        # coexist. The stems are released before compressed-master admission.
-        estimate = math.ceil(max(2*source_pcm + rendered_pcm + 11*largest_pcm, 2.7*rendered_pcm))
+        largest_pcm = max(duration for duration, _ in rows) * max(rate, 44100) * 8
+        # Analysis releases both estimates per worker. Rendering materializes
+        # one pair of stems alongside the decoder and the live deck workspace.
+        # The verified FLAC can be promoted directly after its PCM readback.
+        analysis_peak = 6 * selected * largest_pcm
+        render_peak = rendered_pcm + 14 * largest_pcm
+        master_peak_bytes = rendered_pcm * 1.9 + 16 * 1024**2
+        estimate = math.ceil(max(analysis_peak, render_peak, master_peak_bytes))
     if active is not None and estimate > active.work_budget.maximum:
         from .storage_budget import StorageLimitError
         raise StorageLimitError(f'Working-storage estimate {estimate/GIB:.1f} GiB exceeds the selected {active.work_budget.maximum/GIB:g} GiB limit; choose a larger --scratch-max-gib or a smaller set')

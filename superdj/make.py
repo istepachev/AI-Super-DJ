@@ -29,6 +29,9 @@ def _make(args):
     from .adapters import master_set, prepare_tracks
     from .quality import export_audio, measure_audio
     files = collect(args.inputs)
+    require_unused = getattr(args, 'require_unused_sources', False)
+    if require_unused and (getattr(args, 'allow_repeats', False) or len(files) < 2):
+        raise ValueError('A history-checked set requires multiple tracks and excludes repeat mode')
     runtime = runtime_config()
     folder_input=len(args.inputs)==1 and Path(args.inputs[0]).expanduser().is_dir()
     from .programme import request_from_args,select_pool
@@ -115,10 +118,13 @@ def _make(args):
         resources['source_probes']=[p for p in resources['source_probes'] if Path(p['path']) in set(files)]
     git = runtime.get("git", "git")
     records = selection['tracks'] if selection else [{"id": f"track_{i:02}", "path": str(p)} for i, p in enumerate(files, 1)]
+    if require_unused:
+        from .programme import assert_new_sources
+        assert_new_sources(records)
     playlist=selection or {
         "tracks": records,
         "selection": "automatic folder history filtering" if folder_input else "all explicit supplied files retained",
-        "require_unused_sources": folder_input and not getattr(args, 'allow_repeats', False),
+        "require_unused_sources": require_unused or (folder_input and not getattr(args, 'allow_repeats', False)),
     }
     playlist.update(excluded_previous_sources=exclusions,excluded_short_sources=short_exclusions,workflow_preferences=preferences)
     write_json(work / "playlist.json",playlist)

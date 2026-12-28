@@ -598,7 +598,7 @@ def analyze_track(path: str | Path, *, ffmpeg: str = "ffmpeg", cache_dir: str | 
                   backend: str = "librosa", checkpoint: str = "final0", device: str = "cpu",
                   grid: Mapping[str, Any] | None = None, track_id: str | None = None,
                   allow_model_download: bool = False, use_cache: bool = True,
-                  cue_backend: str = "hybrid") -> dict[str, Any]:
+                  cue_backend: str = "hybrid", rolling_stems: bool = False) -> dict[str, Any]:
     """Measure a complete track and return a JSON-serializable analysis record.
 
     `grid` can contain explicit beats/downbeats, or bpm + first_downbeat_s +
@@ -645,6 +645,8 @@ def analyze_track(path: str | Path, *, ffmpeg: str = "ffmpeg", cache_dir: str | 
     from .execution import environment
     options['cue_environment'] = environment(cue_config['python']) if cue_config else None
     options['stem_environment'] = environment(stem_config['python']) if stem_config else None
+    if rolling_stems and stem_config:
+        options['rolling_stems'] = 1
     options['beat_environment'] = environment(runtime.get('beat_python') or __import__('sys').executable)
     cache_key = hashlib.sha256(json.dumps(options, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
     record_path = cache / "analysis" / f"{cache_key}.json"
@@ -659,6 +661,10 @@ def analyze_track(path: str | Path, *, ffmpeg: str = "ffmpeg", cache_dir: str | 
             vocal = record.get('vocal_stem') or {}
             hashes = vocal.get('artifact_sha256', {})
             valid = not vocal or (hashes and all(sha256(vocal[name]) == digest for name, digest in hashes.items()))
+            if rolling_stems and stem_config:
+                from .rolling_stems import _recipe
+                witness = vocal.get('rolling_stems') or {}
+                valid = bool(witness.get('pcm')) and witness.get('recipe') == _recipe(stem_config, ffmpeg)
             if valid:
                 record['id'] = track_id or source_hash[:16]
                 record['path'] = str(source)
@@ -763,7 +769,11 @@ def analyze_track(path: str | Path, *, ffmpeg: str = "ffmpeg", cache_dir: str | 
                 if abs(float(beats[i])-float(cue['time']))<=1e-6 and (cue.get('grid_anchor')!='downbeat' or i in indices):
                     cue['time']=cue['seconds']=float(beats[i]);cue['beat_index']=i
                     cue['native_source_sample']=native_review['corrected_beat_samples'][i]
-        vocals = separate(source, source_hash, cache, stem_config, ffmpeg) if stem_config else None
+        if rolling_stems and stem_config:
+            from .rolling_stems import analyze_stems
+            vocals = analyze_stems(source, source_hash, cache, stem_config, ffmpeg)
+        else:
+            vocals = separate(source, source_hash, cache, stem_config, ffmpeg) if stem_config else None
         voice_profile = (vocals or {}).get("profile", [])
         def vocal_risk(time):
             if not voice_profile:

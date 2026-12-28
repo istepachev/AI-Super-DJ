@@ -16,7 +16,7 @@ def test_transient_replace_refusal_preserves_old_json_until_commit(tmp_path,monk
         return original(source,destination)
     monkeypatch.setattr(Path,'replace',replace)
     write_json(target,{'new':'данные'})
-    assert len(calls)==3 and json.loads(target.read_text())=={'new':'данные'}
+    assert len(calls)==3 and json.loads(target.read_text(encoding='utf-8'))=={'new':'данные'}
     assert set(tmp_path.iterdir())=={target}
 
 

@@ -1,9 +1,31 @@
 """Conditional percussion ownership on exact, final overlap PCM."""
 from pathlib import Path
+from contextlib import contextmanager
+from contextvars import ContextVar
+from tempfile import TemporaryDirectory
 import hashlib
 import numpy as np
 import soundfile as sf
 from .derived_audio import derived_scope
+
+_rolling_pair = ContextVar('superdj_rolling_percussion', default=None)
+
+
+@contextmanager
+def rolling_pair(directory):
+    """Keep the original PCM and its estimates for exactly one complete handoff."""
+    from .execution import current
+    from .storage_budget import validate_storage_path
+    validate_storage_path(directory)
+    session = current()
+    parent = Path(session.root if session else directory).resolve(strict=True)
+    validate_storage_path(parent)
+    with TemporaryDirectory(prefix='pair-', dir=parent) as scratch:
+        token = _rolling_pair.set(Path(scratch))
+        try:
+            yield
+        finally:
+            _rolling_pair.reset(token)
 
 def needs_handoff(outgoing_warp,incoming_warp,*,style='default'):
     if style not in ('default','sync','zhilin'):raise ValueError('Unknown percussion mixing style')
@@ -61,6 +83,13 @@ def final_drum_estimates(outgoing,incoming,sample_rate,directory,*,ffmpeg='ffmpe
     session=current()
     shared_cache=session.root if session else None
     cache=Path(shared_cache)/'final-percussion' if shared_cache else Path(directory)
+    pair = _rolling_pair.get()
+    if pair is not None:
+        # Deep recovery paths can exceed MAX_PATH in libsndfile. Keep the
+        # full digest and the deck role, including during independent rechecks.
+        from .storage_budget import validate_storage_path
+        validate_storage_path(directory)
+        directory = cache = pair
     directory=Path(directory);directory.mkdir(parents=True,exist_ok=True)
     def one(item):
         role,pcm=item
