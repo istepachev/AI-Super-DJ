@@ -47,6 +47,10 @@ def _coverage(audit,warp,*,final_endpoint=False):
         required=required_bass_views(row)
         if not required['mixture']<=seen('bass_body')or not required['estimate']<=seen('estimated_bass'):return False
         if not set(row.get('native_mixture_reference',{}).get('initial_front_required_beats',[]))<=seen('initial_front'):return False
+        if not set(row.get('native_mixture_reference',{}).get('canonical_primary_required_beats',[]))<=seen('primary'):return False
+        estimate=row.get('native_estimate_witnesses') or {}
+        if not set(estimate.get('required_mixture_beats',[]))<=seen('native_estimate_mixture'):return False
+        if not set(estimate.get('required_estimated_beats',[]))<=seen('native_estimate_estimated'):return False
     return True
 
 

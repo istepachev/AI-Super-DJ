@@ -52,6 +52,7 @@ def fresh_arrangement_alternative(plan, records, error, excluded, attempt, *, sa
         candidate = arrange_sync(proposal,records,sample_rate=sample_rate,zhilin=True,ffmpeg=ffmpeg,
             target_play_seconds=preferences.get('target_play_seconds',210.),
             maximum_play_seconds=preferences.get('maximum_play_seconds',300.),
+            prefer_native_fronts=bool(plan.get('prefer_native_fronts')),
             excluded_sections=blocked,section_ranges=ranges)
         selected = candidate['sections'][identity]
         if selected['predicted_play_seconds'] >= 60:

@@ -73,9 +73,6 @@ def test_prepared_measurement_rebinds_identical_renamed_input(tmp_path, monkeypa
     def measure(path,**options):
         calls.append(str(path));return {'path':str(path),'integrated_lufs':-14.2,'full_decode_ok':True}
     monkeypatch.setattr('superdj.quality.measure_audio',measure)
-    # This unit test is about identity and measurement reuse, not an actual
-    # decoder. Keep it independent of the workstation's FFmpeg installation.
-    monkeypatch.setattr('superdj.audio.ffmpeg_executable', lambda _: 'fixture-decoder')
     with execution() as session:
         enable(session,'programme')
         records=[{'id':'a'},{'id':'b'}]

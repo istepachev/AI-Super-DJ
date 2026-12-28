@@ -99,6 +99,34 @@ def test_attack_band_reuse_retains_rows_for_padded_copies_and_changed_audio(monk
         assert len(calls) == 3
 
 
+def test_source_and_template_audits_share_exact_bands(monkeypatch):
+    from superdj import kick_grid
+    audio = np.random.default_rng(413).normal(0, .03, (96000, 2)).astype('float32')
+    centres = [.7, 1.7, 2.7]
+    templates = np.random.default_rng(414).normal(size=(3, 480))
+    reference = kick_grid.attack_events(audio, 16000, centres)
+    upper = kick_grid.attack_events(audio, 16000, centres, attack_band_hz=(180,1200))
+    template = kick_grid.template_attack_rows(audio, 16000, centres, templates)
+    real = kick_grid.resample_poly
+    calls = []
+
+    def counted(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(kick_grid, 'resample_poly', counted)
+    with derived_scope(limit_bytes=8*1024**2):
+        assert kick_grid.attack_events(audio, 16000, centres) == reference
+        assert kick_grid.attack_events(audio.copy(), 16000, centres) == reference
+        assert kick_grid.template_attack_rows(audio, 16000, centres, templates) == template
+        assert kick_grid.attack_events(audio, 16000, centres, attack_band_hz=(180,1200)) == upper
+        assert kick_grid.attack_events(audio, 16000, centres, attack_band_hz=(180,1200)) == upper
+        assert len(calls) == 2
+        audio[2000,0] += 1
+        kick_grid.attack_events(audio, 16000, centres)
+        assert len(calls) == 3
+
+
 def test_completion_pipeline_works_ahead_of_slow_first_item_and_slow_consumer(monkeypatch):
     monkeypatch.setattr('superdj.resources.available_memory', lambda: 8*1024**3)
     release = threading.Event()

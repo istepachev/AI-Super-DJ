@@ -4,8 +4,10 @@ from copy import deepcopy
 import tempfile
 import numpy as np
 import soundfile as sf
+from .derived_audio import derived_scope
 
 
+@derived_scope()
 def calibrate_window(path, times, *, source_origin=0., band=None, ffmpeg='ffmpeg'):
     """Require a dominant, temporally distributed family in native source PCM.
 
@@ -66,11 +68,21 @@ def calibrate_window(path, times, *, source_origin=0., band=None, ffmpeg='ffmpeg
 def calibrate_render_windows(records, prepared, order, head, tail, sections, transitions, edges, *, ffmpeg, directory):
     """Retain explicit locks, overlap counts, output clocks and protected music."""
     from .execution import cached
+    from .native_onset_grid import confirmed_record,window_binding
     sections=deepcopy(sections);reports={}
     for position,identity in enumerate(order):
         record=records[identity];item=prepared.get(identity,prepared.get(str(record['path']),record['path']))
         item=item if isinstance(item,dict) else {'path':item}
         stem=record.get('vocal_stem') or {};evidence=record.get('kick_evidence') or {}
+        native=confirmed_record(record) if not record.get('kick_evidence') else None
+        def exact_window(window):
+            if not native or window is None or window.clock is None:return None
+            rate=int(round(window.clock['frames']/window.clock['duration_seconds']))
+            return window_binding(native,window.times,rate)
+        # A mixed modified/unmodified deck must not retain only half a source
+        # binding and then have its other half enter legacy anchor refinement.
+        active=[w.get(identity) for w in (head,tail) if w.get(identity) is not None and w.get(identity).clock is not None]
+        if native and any(exact_window(w) is None for w in active):native=None
         section=sections.get(identity) or {};original={}
         for role,windows,edge_index,boundary,lock in (
                 ('head',head,position-1,'start','incoming_start_seconds'),
@@ -79,6 +91,22 @@ def calibrate_render_windows(records, prepared, order, head, tail, sections, tra
             if window is None or window.clock is None:continue
             source=evidence.get(role) or {}
             if source.get('allow_variable_attack_family'):continue
+            exact=exact_window(window)
+            if exact is not None:
+                # The full source clock is already selected from independently
+                # measured causal fronts. Another local band estimate must not
+                # reinterpret the musical quarter as a louder delayed body.
+                locked=section.get('locked_'+boundary)
+                if locked is None:locked=(edges[edge_index].get('cue_locks') or {}).get(lock) is not None
+                preserved={'times':window.times.tolist(),'original_times':window.times.tolist(),'maximum_label_correction_seconds':0.,
+                    'native_period_seconds':native['source_clock_period_seconds'],'source_beat_indices':list(exact),
+                    'binding_sha256':native['binding_sha256'],'boundary_locked':bool(locked),'source_clock_preconfirmed':True,
+                    'attack_observations_inferred':False,'method':'exact preconfirmed causal native source lattice; no repeat body recalibration',
+                    'actual_prepared_source_reference_validation_required':True}
+                reports.setdefault(identity,{})[role]=preserved
+                transition=transitions[edge_index];prefix='incoming' if role=='head' else 'outgoing'
+                transition[prefix+'_native_clock']=preserved
+                continue
             path=source.get('path') or item.get('drum_path') or stem.get('drums_path') or item['path']
             origin=source.get('source_start_seconds',stem.get('drum_source_start_seconds',0.) if path!=item['path'] else 0.)
             result=cached('native_clock',{'path':Path(path),'times':window.times,'origin':origin,
@@ -105,5 +133,7 @@ def calibrate_render_windows(records, prepared, order, head, tail, sections, tra
             for key in ('predicted_solo_seconds','predicted_play_seconds','predicted_chapter_seconds'):
                 if key in section:section[key]+=body_delta
             section['source_span_seconds']=section['end']-section['start']
+            section['native_clock_calibration']=reports[identity]
+        elif section and identity in reports:
             section['native_clock_calibration']=reports[identity]
     return sections,reports

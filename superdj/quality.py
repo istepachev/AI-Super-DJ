@@ -48,7 +48,9 @@ def measure_audio(path: str | Path, *, ffmpeg: str = "ffmpeg", ffprobe: str = "f
             "full_decode_ok": True, "measurement": "FFmpeg ebur128 full recording, oversampled true peak", **values}
 
 
-def export_audio(master: str | Path, output_dir: str | Path, name: str, *, ffmpeg="ffmpeg", ffprobe="ffprobe", maximum_true_peak=-1.0, mp3=True, overwrite=False) -> dict:
+def export_audio(master: str | Path, output_dir: str | Path, name: str, *, ffmpeg="ffmpeg", ffprobe="ffprobe", maximum_true_peak=-1.0, mp3=True, overwrite=False, maximum_flac_bytes=None) -> dict:
+    if maximum_flac_bytes is not None and (type(maximum_flac_bytes) is not int or maximum_flac_bytes <= 0):
+        raise ValueError('The FLAC export extent must be an explicit positive byte count')
     directory = Path(output_dir)
     directory.mkdir(parents=True, exist_ok=True)
     extensions = ["flac", "mp3"] if mp3 else ["flac"]
@@ -65,9 +67,17 @@ def export_audio(master: str | Path, output_dir: str | Path, name: str, *, ffmpe
                 command += ["-af", f"volume={gain:.4f}dB"]
             if extension == "flac":
                 command += ["-c:a", "flac", "-sample_fmt", "s32", "-bits_per_raw_sample", "24", "-compression_level", "8"]
+                if maximum_flac_bytes is not None:
+                    command += ['-fs', str(maximum_flac_bytes)]
             else:
                 command += ["-c:a", "libmp3lame", "-b:a", "320k"]
             execute(command + [str(staged)])
+            if extension == 'flac' and maximum_flac_bytes is not None:
+                import soundfile as sf
+                from .storage_budget import StorageLimitError
+
+                if staged.stat().st_size > maximum_flac_bytes or sf.info(staged).frames != sf.info(master).frames:
+                    raise StorageLimitError('The complete FLAC exceeds its admitted export extent')
             measured = measure_audio(staged, ffmpeg=ffmpeg, ffprobe=ffprobe, log=directory / f"{name}_{extension}_qa.log")
             if measured["true_peak_dbfs"] is None:
                 raise ValueError("Export produced silent or invalid audio")

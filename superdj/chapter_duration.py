@@ -36,7 +36,8 @@ def retain_chapter_target(candidate, records, identity, changed_role, *, sample_
         result=arrange_sync(proposal,records,sample_rate=sample_rate,ffmpeg=ffmpeg,
             zhilin=candidate.get('style')=='zhilin',target_play_seconds=preferences.get('target_play_seconds',210.),
             maximum_play_seconds=preferences.get('maximum_play_seconds',300.),
-            allow_long_play=bool(candidate.get('long_play_explicit')),section_ranges=ranges)
+            allow_long_play=bool(candidate.get('long_play_explicit')),section_ranges=ranges,
+            prefer_native_fronts=bool(candidate.get('prefer_native_fronts')))
     except RenderError:
         return candidate, None
     selected=result['sections'][identity]

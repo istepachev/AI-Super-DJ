@@ -6,6 +6,16 @@ PREFERRED_FRACTION = .90
 TOLERANCE_SECONDS = .05
 
 
+class PlaytimeRefusal(ValueError):
+    """Measured or predicted chapter distribution rejected by the stock gate."""
+    def __init__(self, result):
+        self.audit = result
+        super().__init__(f'Golden 3–4 minute rule: {result["normal_count"]}/{result["track_count"]} chapters meet the target; '
+                         f'at least {result["required_normal_count_for_supplied_material"]} are required (80%, preferred 90%). '
+                         'Choose longer compatible source windows or revise automatic selection; '
+                         'do not publish a mostly two-minute set.')
+
+
 def playback_intent(record):
     """A musical exception is selected explicitly, never guessed from energy."""
     value = record.get('playback_intent')
@@ -96,8 +106,5 @@ def audit_playtime(plan, records, *, tracks=None, total_frames=None, sample_rate
         'status':('constrained_by_supplied_material' if passed and normal<minimum else 'satisfied' if passed else 'too_many_automatic_exceptions'),
         'unavoidable_source_constraints':unavoidable,'exceptions':exceptions}
     if require and not passed:
-        raise ValueError(f'Golden 3–4 minute rule: {normal}/{count} chapters meet the target; '
-                         f'at least {required} are required (80%, preferred 90%). '
-                         'Choose longer compatible source windows or revise automatic selection; '
-                         'do not publish a mostly two-minute set.')
+        raise PlaytimeRefusal(result)
     return result

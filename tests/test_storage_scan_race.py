@@ -5,6 +5,20 @@ import pytest
 from superdj.storage_budget import tree_bytes, owned_roots
 
 
+@pytest.mark.skipif(os.name != 'nt', reason='Windows native directory enumeration')
+def test_native_scan_counts_same_bytes_and_keeps_bounds(tmp_path):
+    from superdj.storage_budget import StorageLimitError
+    from superdj.windows_storage_scan import windows_tree_bytes
+
+    sub = tmp_path / 'деки'
+    sub.mkdir()
+    (tmp_path / 'mix.wav').write_bytes(b'1234')
+    (sub / 'deck.wav').write_bytes(b'56789')
+    assert windows_tree_bytes(tmp_path) == tree_bytes(tmp_path) == 9
+    with pytest.raises(StorageLimitError, match='too many entries'):
+        windows_tree_bytes(tmp_path, max_entries=2)
+
+
 def test_directory_disappears_after_scan_discovery(tmp_path, monkeypatch):
     vanished=tmp_path/'completed';vanished.mkdir()
     (tmp_path/'retained').write_bytes(b'keep')

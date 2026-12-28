@@ -23,15 +23,30 @@ def read_json(path: str | Path) -> Any:
     return json.loads(Path(path).read_text(encoding="utf-8"))
 
 
-def write_json(path: str | Path, value: Any) -> None:
+def _encode_json(value: Any, *, compact: bool = False) -> bytes:
+    """The exact UTF-8 bytes that the atomic writer will store.
+
+    Ordinary reports keep their existing indentation and native newline
+    convention. Compact private index records may omit insignificant spacing.
+    """
+    import os
+    text = json.dumps(value, ensure_ascii=False, allow_nan=False,
+                      **({'separators': (',', ':')} if compact else {'indent': 2}))
+    return text.replace('\n', os.linesep).encode('utf-8')
+
+
+def _write_json_bytes(path: str | Path, payload: bytes, *, expected_target: Path | None = None) -> Path:
     target = private_path(path)
+    if expected_target is not None and target != expected_target:
+        from .storage_budget import StorageLimitError
+        raise StorageLimitError('Metadata destination changed during storage admission')
     target.parent.mkdir(parents=True, exist_ok=True)
     import os, tempfile
     fd, name = tempfile.mkstemp(prefix='', suffix='', dir=target.parent)
     os.close(fd)
     temporary = Path(name)
     try:
-        temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False), encoding='utf8')
+        temporary.write_bytes(payload)
         for delay in (0.,.025,.075,.15,.3):
             if delay:time.sleep(delay)
             try:
@@ -41,6 +56,11 @@ def write_json(path: str | Path, value: Any) -> None:
                 if delay==.3:raise
     finally:
         temporary.unlink(missing_ok=True)
+    return target
+
+
+def write_json(path: str | Path, value: Any) -> None:
+    _write_json_bytes(path, _encode_json(value))
 
 
 

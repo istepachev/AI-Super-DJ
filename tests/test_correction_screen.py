@@ -59,7 +59,7 @@ def test_changed_best_snapshot_and_changed_output_length_are_not_reused(tmp_path
 
 
 @pytest.mark.parametrize('cycle',[False,True])
-def test_repeated_failed_corrections_keep_all_attempts_and_identical_actual_pcm(tmp_path,monkeypatch,cycle):
+def test_repeated_failed_corrections_reject_duplicate_proposals_and_preserve_actual_pcm(tmp_path,monkeypatch,cycle):
     from test_sync import RenderedSyncTests
     from superdj import kick_grid,sync,render
     from superdj.audio import ffmpeg_executable
@@ -68,14 +68,13 @@ def test_repeated_failed_corrections_keep_all_attempts_and_identical_actual_pcm(
     if not rubber:pytest.skip('Actual Rubber Band required')
     records=RenderedSyncTests().fixtures(tmp_path,[120,122]);plan=plan_tracks(records,mode='fixed')
     real_audit=kick_grid.rendered_attack_audit;real_run=render._run
-    observations={};calls=[];mode=['baseline']
+    calls=[];mode=['baseline']
     def audit(path,mapping,sample_rate):
         value=real_audit(path,mapping,sample_rate)
-        key=(mode[0],str(path));count=observations.get(key,0);observations[key]=count+1
-        # Exercise the existing ten-step search, then retain real independent
-        # final attack checks. No backend/audio operation is mocked.
-        if count<10:value={**value,'maximum_measured_drift_seconds':.006}
-        return value
+        # A persistent declared contradiction cannot disappear merely by
+        # repeating an identical numeric map or by retrying the same cycle.
+        # Actual source and output PCM still go through the native auditor.
+        return {**value,'maximum_measured_drift_seconds':.006}
     def compensate(mapping,*args,**kwargs):
         if not cycle:return
         for anchor in mapping['anchors']:
@@ -99,31 +98,23 @@ def test_repeated_failed_corrections_keep_all_attempts_and_identical_actual_pcm(
                 results.append(render.render_plan(plan,records,{},tmp_path/f'{label}.wav',tmp_path/label,
                     ffmpeg=ffmpeg_executable(),rubberband=rubber,sample_rate=16000,tempo_conflict_policy='sync'))
             except TransitionFailure as error:failures.append(error)
-    if failures:
-        # An unchanged deliberately uncorrected backend can exceed the new
-        # ordinary bound. Caching must retain the same rejected PCM and all
-        # ten attempts; it must never turn rejection into a released master.
-        assert len(failures)==2 and not results
-        failed=failures[0].evidence['failed_track']
-        assert failures[1].evidence['failed_track']==failed
-        assert all('attack recognition' in str(e) for e in failures)
-        assert not (tmp_path/'baseline.wav').exists() and not (tmp_path/'candidate.wav').exists()
-        completed=[r['id'] for r in records].index(failed)+1
-        for number in range(1,completed+1):
-            name=f'track-{number:02d}-warped.wav'
-            np.testing.assert_array_equal(sf.read(tmp_path/'baseline'/name)[0],sf.read(tmp_path/'candidate'/name)[0])
-        assert calls.count('baseline')==10*completed
-        assert calls.count('candidate')<calls.count('baseline')
-        return
-    np.testing.assert_array_equal(sf.read(tmp_path/'baseline.wav',dtype='float32')[0],sf.read(tmp_path/'candidate.wav',dtype='float32')[0])
-    assert calls.count('baseline')==20
-    assert calls.count('candidate')<calls.count('baseline')
-    for before,after in zip(results[0]['tracks'],results[1]['tracks']):
-        b=before['warp']['post_render_transient_audit'];a=after['warp']['post_render_transient_audit']
-        assert len(a['iterations'])==len(b['iterations'])==10
-        assert a['final']==b['final']
-        screen=a['duplicate_map_screen']
-        assert screen['same_map_backend_calls_skipped']+screen['best_map_backend_calls_reused']>0
+    # Disabling the older current/best snapshot reuse does not disable the
+    # exact proposal screen. The same contradictory PCM stays rejected after
+    # at most two genuinely distinct backend maps (one for a no-op).
+    assert len(failures)==2 and not results
+    failed=failures[0].evidence['failed_track']
+    assert failures[1].evidence['failed_track']==failed
+    assert not (tmp_path/'baseline.wav').exists() and not (tmp_path/'candidate.wav').exists()
+    completed=[r['id'] for r in records].index(failed)+1
+    for number in range(1,completed+1):
+        name=f'track-{number:02d}-warped.wav'
+        np.testing.assert_array_equal(sf.read(tmp_path/'baseline'/name)[0],sf.read(tmp_path/'candidate'/name)[0])
+    assert 0<calls.count('baseline')<=((2 if cycle else 1)*completed)
+    assert calls.count('candidate')==calls.count('baseline')
+    for error in failures:
+        history=error.evidence['warp']['acoustic_candidate_search']['decisions']
+        assert 1<=len(history)<=2
+        assert history[-1].get('no_new_safe_timing_map') or history[-1]['action'].startswith('stop_')
 
 
 def test_duplicate_screen_changes_invalidate_clip_cache(tmp_path):

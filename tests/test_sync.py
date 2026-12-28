@@ -98,7 +98,8 @@ class RenderedSyncTests(unittest.TestCase):
                 self.assertLess(edge["mapped_beat_alignment_max_error_seconds"], 1/16000)
 
     def test_long_overlaps_preserve_rendered_phase_across_all_beats(self):
-        for bpms, requested, bars in (((138,174), None,16), ((135,145),None,32), ((126,123),None,32), ((138,174),32,32)):
+        for bpms, requested, bars in (((138,174), None,16), ((135,145),None,32), ((126,123),None,32),
+                                      ((138,174),32,32), ((174,138),32,32)):
             with self.subTest(bpms=bpms, bars=bars), tempfile.TemporaryDirectory() as temporary:
                 d = Path(temporary)
                 result = self.render(d, self.fixtures(d, bpms), sync_transition_bars=requested, transition_bars=32)

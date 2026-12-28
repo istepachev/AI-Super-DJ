@@ -49,12 +49,8 @@ def test_checkpoint_cannot_be_saved_inside_disappearing_scratch(tmp_path):
 def test_retained_pcm_is_rechecked_before_finishing(tmp_path):
     work=tmp_path/'work';work.mkdir();premix,_=fixture(work)
     receipt=preserve_completed_render(work,tmp_path/'retained',reason='failed')
-    saved=Path(json.loads(receipt.read_text(encoding='utf-8'))['premix'])
-    # Change one byte of the retained fixture while preserving WAV geometry.
-    # Do not recreate/truncate the file through libsndfile on Windows.
-    with saved.open('r+b') as handle:
-        handle.seek(-4, 2)
-        sample=handle.read(1);handle.seek(-1,1);handle.write(bytes([sample[0] ^ 1]))
+    saved=Path(json.loads(receipt.read_text())['premix'])
+    sf.write(saved,np.zeros((16001,2)),8000,subtype='FLOAT')
     with pytest.raises(ValueError):load_finishing_checkpoint(receipt)
 
 

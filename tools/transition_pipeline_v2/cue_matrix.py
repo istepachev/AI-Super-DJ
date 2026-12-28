@@ -17,16 +17,16 @@ from pathlib import Path
 import pickle
 import sqlite3
 
-VERSION = "exact-local-cue-matrix-v1"
+VERSION = "exact-local-cue-matrix-v2"
 FROZEN_SHA = "1593ce790e7887fa78e678c1e225cbc4efd07a4fe2a49e4b90d322ea642b8a9e"
 BASE_SHA = "f7ba250c5c90a9341198e1b13f3ae608cd67ff1d2c1c5c6ae83ed10ec075d32a"
 FINITE_SHA = "b733476bdb9f036ae1fe09f76704031eb3080fda71c507dc7de0c884515e159c"
-RENDER_SHA = "92e9627e583292af7012eea5b3eac22d656d081a4da20d9c5635164b3ef8c134"
-SYNC_SHA = "62f844c009158146bdd122a6dc8408d98dee04851f61b6434ce06c137a4af57f"
+RENDER_SHA = "b4faa9a82caa8ff0239184351057fb7ce7300a931c7781bdef1209f3eb772dd4"
+SYNC_SHA = "920984eeea11e832bb5814567a63fa6d9bb2466a67f67025b5865588b34386c5"
 FACTORY_SHA = "16969772a5d9da7ebcffda89a10a8083e25d7227ab60a044268800cd38776e6d"
 PACING_SHA = "8abbb3423ff7b56438a73305730ab054b8f88896eb370ce59434796aa9b6cc5d"
 CHAPTER_SHA = "a3318c11bcf02a3e106d8e4d7ec40cb67f835bdfb4b02e55cf72eeaeb0f9fe91"
-RUNTIME_KERNEL_SHA = "34bd7627415505c062695e06dbb7d9d9d9553c4b9188c419047bc90e540b02dc"
+RUNTIME_KERNEL_SHA = "f0847a287cb1bca569b752955302e0feff9b32263f05c776fbec8048360d0f91"
 CHAPTER_OUT = "CUE chapter requires another boundary within original 3–4 minute pacing"
 CHAPTER_IN = "Incoming CUE leaves insufficient chapter capacity with its existing outgoing clock; choose an earlier entrance"
 _scope = ContextVar("exact_local_cue_matrix", default=None)

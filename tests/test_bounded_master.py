@@ -40,8 +40,12 @@ def test_true_peak_keeps_fir_context_across_every_block(audio,block):
     assert sm.true_peak(sm.FileAudio(path,block))==expected
 
 
-@pytest.mark.parametrize('frames,ahead',[(47,221),(514,221),(8197,221),(8197,220)])
-def test_limiter_release_and_future_minimum_do_not_restart_at_blocks(tmp_path,frames,ahead):
+@pytest.mark.parametrize('frames,ahead,block', [
+    (47, 221, 127), (514, 221, 127), (8197, 221, 127), (8197, 220, 127),
+    (8209, 0, 257), (1025, 1, 1), (1025, 511, 61), (8197, 220, 4093),
+])
+@pytest.mark.parametrize('inplace', [False, True])
+def test_limiter_release_and_future_minimum_do_not_restart_at_blocks(tmp_path,frames,ahead,block,inplace):
     x=np.random.default_rng(8).normal(0,1.2,(frames,2));path=tmp_path/'input.wav'
     sf.write(path,x,44100,subtype='DOUBLE');coefficient=np.exp(-1./(44100*.1));ceiling=10**(-1.5/20)
     gain=.91;peaks=np.max(abs(x*gain),axis=1)
@@ -53,10 +57,12 @@ def test_limiter_release_and_future_minimum_do_not_restart_at_blocks(tmp_path,fr
     shifted=(minimum_filter1d(np.r_[envelope,np.ones(ahead)],size=ahead+1,origin=-((ahead+1)//2))[:frames]
              if ahead<frames else np.full(frames,min(envelope)))
     expected=(x*gain)*shifted[:,None]
-    result=sm.lookahead(sm.FileAudio(path,127),tmp_path/'out.wav',tmp_path/'env.wav',
-        SimpleNamespace(soft_clip=lambda a,c:a),gain,-1.5,ahead*1000/44100,100.)
+    output = path if inplace else tmp_path/'out.wav'
+    result=sm.lookahead(sm.FileAudio(path,block),output,
+        SimpleNamespace(soft_clip=lambda a,c:a),gain,-1.5,ahead*1000/44100,100.,
+        inplace=inplace)
     assert np.array_equal(sf.read(result.path)[0],expected)
-    assert not (tmp_path/'env.wav').exists()
+    assert {path.name for path in tmp_path.iterdir()} == {'input.wav', output.name}
 
 
 @pytest.mark.parametrize('channels',[1,2])
@@ -85,6 +91,145 @@ def test_memory_budget_long_master_and_unavailable_gpu_adapt_without_changing_pr
     assert result['jobs']==result['cpu_jobs']==1
     assert result['devices']==['cpu'] and result['device_fallback']
     assert not result['preparation_overlap'] and not result['audio_precision_changed']
+
+
+@pytest.mark.parametrize('frames,channels,bypass,expected_per_frame', [
+    (5220 * 48000, 2, False, 22),
+    (5220 * 48000, 2, True, 32),
+    (5220 * 48000, 1, False, 32),
+    (270_000_000, 2, False, 32),
+])
+def test_bounded_master_storage_admission_matches_scratch_route(
+        monkeypatch,frames,channels,bypass,expected_per_frame):
+    from superdj import execution
+    from superdj.storage_budget import StorageLimitError, WorkBudget
+
+    expected = frames * expected_per_frame + GIB
+    budget = WorkBudget(expected - 1)
+    monkeypatch.setattr(execution, 'current', lambda: SimpleNamespace(work_budget=budget))
+    with pytest.raises(StorageLimitError, match='Working-storage limit exceeded'):
+        admit_master(frames, 48000, channels, memory=2*GIB, bypass_highpass=bypass)
+
+    budget.maximum = expected
+    report = admit_master(frames, 48000, channels, memory=2*GIB, bypass_highpass=bypass)
+    assert report['mode'] == 'bounded'
+    assert report['temporary_pcm_bytes_estimate'] == expected
+    assert report['reused_double_scratch'] is (expected_per_frame == 22)
+
+
+@pytest.mark.parametrize('lookahead_ms', [0., 31.])
+def test_reused_stereo_scratch_produces_the_same_complete_pcm24(tmp_path, monkeypatch, lookahead_ms):
+    from superdj import resources
+
+    rate = 8000
+    source = tmp_path/'premix.wav'
+    samples = np.random.default_rng(42).normal(0, .35, (rate+19, 2))
+    samples[500:502] *= 5
+    sf.write(source, samples, rate, subtype='FLOAT')
+    original = source.read_bytes()
+    backend = SimpleNamespace(pyln=pyln, soft_clip=lambda data, ceiling: ceiling*np.tanh(data/ceiling),
+                              _measure_lra=lambda audio, rate: 1.25)
+    monkeypatch.setattr(sm, '_validate_backend', lambda module: None)
+    kwargs = dict(scratch=tmp_path, target_lufs=-8., block=127, seed=81,
+                  limiter_lookahead_ms=lookahead_ms)
+    reference = tmp_path/'reference.wav'
+    with monkeypatch.context() as legacy:
+        legacy.setattr(resources, 'reuse_bounded_master_scratch', lambda *args, **kwargs: False)
+        before, previous = sm.master(source, reference, backend, **kwargs)
+
+    from contextlib import contextmanager
+    double_writer = sm.double_writer
+    passes = []
+
+    @contextmanager
+    def observe_writer(path, audio, channels=None):
+        passes.append(path.name)
+        with double_writer(path, audio, channels) as output:
+            yield output
+
+    monkeypatch.setattr(sm, 'double_writer', observe_writer)
+    actual = tmp_path/'actual.wav'
+    after, current = sm.master(source, actual, backend, **kwargs)
+    assert not previous['reused_double_scratch'] and current['reused_double_scratch']
+    assert passes == ['filtered.wav']
+    assert before == after
+    assert reference.read_bytes() == actual.read_bytes()
+    assert source.read_bytes() == original
+    assert {f.name for f in tmp_path.iterdir()} == {'premix.wav', 'reference.wav', 'actual.wav'}
+
+
+def test_interrupted_in_place_pass_preserves_premix_and_previous_master(tmp_path, monkeypatch):
+    rate = 8000
+    source = tmp_path/'premix.wav'
+    sf.write(source, np.random.default_rng(65).normal(0, .2, (rate, 2)), rate, subtype='FLOAT')
+    original = source.read_bytes()
+    actual = tmp_path/'master.wav'
+    actual.write_bytes(b'previous verified master')
+    monkeypatch.setattr(sm, '_validate_backend', lambda module: None)
+    calls = []
+
+    def interrupt(data, ceiling):
+        calls.append(len(data))
+        if len(calls) == 4:
+            raise RuntimeError('interrupted in-place pass')
+        return data
+
+    backend = SimpleNamespace(pyln=pyln, soft_clip=interrupt, _measure_lra=lambda audio, rate: None)
+    with pytest.raises(RuntimeError, match='interrupted in-place pass'):
+        sm.master(source, actual, backend, scratch=tmp_path, block=127, seed=81)
+    assert len(calls) == 4
+    assert source.read_bytes() == original
+    assert actual.read_bytes() == b'previous verified master'
+    assert {f.name for f in tmp_path.iterdir()} == {'premix.wav', 'master.wav'}
+
+
+@pytest.mark.parametrize('channels,lookahead_ms,bypass', [(2,31.,False),(2,0.,False),(1,5.,False),(2,5.,True)])
+def test_replay_master_matches_all_output_samples_and_measurements(tmp_path, monkeypatch, channels, lookahead_ms, bypass):
+    rate = 8000
+    samples = np.random.default_rng(42).normal(0, .35, (rate + 177, channels))
+    samples[500:502] *= 5
+    source = tmp_path / 'premix.wav'
+    sf.write(source, samples, rate, subtype='FLOAT')
+    original = source.read_bytes()
+
+    def lra(audio, rate):
+        return float(np.sum(audio[195:1000] ** 2) + np.sum(audio[2127:3612] ** 2))
+
+    backend = SimpleNamespace(pyln=pyln, soft_clip=lambda data, ceiling: ceiling * np.tanh(data / ceiling),
+                              _measure_lra=lra)
+    monkeypatch.setattr(sm, '_validate_backend', lambda module: None)
+    kwargs = dict(scratch=tmp_path, target_lufs=-8., block=127, seed=81,
+                  limiter_lookahead_ms=lookahead_ms, bypass_highpass=bypass)
+    reference = tmp_path / 'stock.wav'
+    expected, _ = sm.master(source, reference, backend, **kwargs)
+
+    def unexpected_double(*_args, **_kwargs):
+        pytest.fail('A replay-only run opened scratch for intermediate DOUBLE PCM')
+
+    monkeypatch.setattr(sm, 'double_writer', unexpected_double)
+    actual = tmp_path / 'replay.wav'
+    report, resources = sm.master(source, actual, backend, replay_pcm=True, **kwargs)
+    assert resources['replayed_exact_stages']
+    assert actual.read_bytes() == reference.read_bytes()
+    assert report == expected
+    assert source.read_bytes() == original
+
+
+def test_replay_admission_accounts_for_only_its_staged_pcm24(monkeypatch):
+    from superdj import execution
+    from superdj.storage_budget import StorageLimitError, WorkBudget
+
+    frames = 5220 * 48000
+    expected = frames * 6 + GIB
+    budget = WorkBudget(expected - 1)
+    monkeypatch.setattr(execution, 'current', lambda: SimpleNamespace(work_budget=budget))
+    with pytest.raises(StorageLimitError):
+        admit_master(frames, 48000, 2, memory=2 * GIB, replay_pcm=True)
+    budget.maximum = expected
+    report = admit_master(frames, 48000, 2, memory=2 * GIB, replay_pcm=True)
+    assert report['mode'] == 'bounded'
+    assert report['temporary_pcm_bytes_estimate'] == expected
+    assert report['replayed_exact_stages'] and not report['reused_double_scratch']
 
 
 def test_invalid_or_silent_input_retains_existing_output_and_removes_temporary_pcm(tmp_path):

@@ -350,6 +350,10 @@ def _order_cost(order: Sequence[int], costs: Sequence[Sequence[float]],
         costs[a][b] for a, b in zip(order, order[1:]))
 
 
+class RouteInfeasible(ValueError):
+    """The validated route constraints admit no complete candidate."""
+
+
 def _greedy(costs: Sequence[Sequence[float]], nodes: Sequence[Sequence[float]],
             first: int | None, last: int | None, ranks: Mapping[int, int]) -> list[int] | None:
     n = len(costs)
@@ -410,7 +414,7 @@ def _exact(costs: Sequence[Sequence[float]], nodes: Sequence[Sequence[float]],
     ends = [last] if last is not None else list(range(n))
     end = min(ends, key=lambda i: (best[full * n + i], ranks[i]))
     if not math.isfinite(best[full * n + end]):
-        raise ValueError("No complete path meets the locked endpoints and tempo constraint")
+        raise RouteInfeasible("No complete path meets the locked endpoints and tempo constraint")
     order = []
     mask = full
     while end >= 0:
@@ -445,7 +449,7 @@ def _beam(costs: Sequence[Sequence[float]], nodes: Sequence[Sequence[float]],
         states = sorted(unique.values(), key=lambda item: (
             item[0], tuple(ranks[i] for i in item[2])))[:width]
         if not states:
-            raise ValueError("Beam search found no complete feasible path; widen the beam or allow tempo resets")
+            raise RouteInfeasible("Beam search found no complete feasible path; widen the beam or allow tempo resets")
     path = list(states[0][2])
     # Evaluate each full directional path: reversing a segment changes both
     # directed edges and the position energy term, so symmetric-TSP shortcuts
@@ -489,7 +493,7 @@ def plan_tracks(records: Sequence[Mapping[str, Any]], *, mode: str = "auto",
                 weights: Mapping[str, float] | None = None, exact_limit: int = 17,
                 beam_width: int = 256,
                 tempo_ramp_max_change: float | None = None,
-                harmonic_mode: str = "classic") -> dict[str, Any]:
+                harmonic_mode: str = "classic", required_edges=(), forbidden_edges=()) -> dict[str, Any]:
     """Plan every input once, or diagnose a user-defined fixed order.
 
     ``id`` defaults to ``path``. BPM may be unknown; key accepts standard
@@ -535,6 +539,22 @@ def plan_tracks(records: Sequence[Mapping[str, Any]], *, mode: str = "auto",
     if len(set(paths)) != len(paths):
         raise ValueError("Duplicate source paths are not allowed")
     index = {identity: position for position, identity in enumerate(ids)}
+    def checked_edges(values):
+        result = set()
+        for pair in values:
+            if not isinstance(pair, (list, tuple)) or len(pair) != 2 or pair[0] == pair[1] or any(k not in index for k in pair):
+                raise ValueError('Route adjacency constraints must identify distinct selected source IDs')
+            result.add((index[pair[0]], index[pair[1]]))
+        return result
+    required = checked_edges(required_edges)
+    forbidden = checked_edges(forbidden_edges)
+    outgoing, incoming = {}, {}
+    for a,b in required:
+        if a in outgoing and outgoing[a] != b or b in incoming and incoming[b] != a:
+            raise ValueError('Required adjacency constraints cannot branch')
+        outgoing[a], incoming[b] = b, a
+    if required & forbidden:
+        raise RouteInfeasible('A required adjacency is excluded for this route candidate')
     for identity in (first_id, last_id):
         if identity is not None and identity not in index:
             raise ValueError(f"Unknown locked endpoint: {identity}")
@@ -561,10 +581,22 @@ def plan_tracks(records: Sequence[Mapping[str, Any]], *, mode: str = "auto",
     edges = [[_edge(a, b, limit, objective_weights, allow_tempo_reset, ramp_limit, harmonic_mode)
               for b in tracks] for a in tracks]
     costs = [[edge["cost"] for edge in row] for row in edges]
+    # Enforce actual linear adjacency, including the otherwise unchecked
+    # start/end positions. These are candidate route constraints, not source
+    # bans or waivers of rendering/beat/phase checks.
+    for a,b in required:
+        nodes[-1][a]=math.inf
+        nodes[0][b]=math.inf
+    for a in range(len(tracks)):
+        for b in range(len(tracks)):
+            if (a,b) in forbidden or (a in outgoing and outgoing[a]!=b) or (b in incoming and incoming[b]!=a):
+                costs[a][b]=math.inf
     tie_order = list(range(len(tracks)))
     random.Random(seed).shuffle(tie_order)
     ranks = {value: rank for rank, value in enumerate(tie_order)}
     baseline = _greedy(costs, nodes, first, last, ranks)
+    if baseline is not None and not math.isfinite(_order_cost(baseline, costs, nodes)):
+        baseline = None
     if mode == "fixed":
         fixed_ids = list(fixed_order) if fixed_order is not None else ids
         if len(fixed_ids) != len(ids) or set(fixed_ids) != set(ids):
@@ -573,7 +605,7 @@ def plan_tracks(records: Sequence[Mapping[str, Any]], *, mode: str = "auto",
         if first is not None and order[0] != first or last is not None and order[-1] != last:
             raise ValueError("Fixed order conflicts with a locked endpoint")
         if not math.isfinite(_order_cost(order, costs, nodes)):
-            raise ValueError("Fixed order violates the strict tempo constraint")
+            raise RouteInfeasible("Fixed order violates the strict tempo or adjacency constraint")
         method = "fixed order, preserved exactly"
         optimal = None
     elif len(tracks) <= exact_limit:
@@ -583,7 +615,7 @@ def plan_tracks(records: Sequence[Mapping[str, Any]], *, mode: str = "auto",
     else:
         try:
             order = _beam(costs, nodes, first, last, ranks, beam_width)
-        except ValueError:
+        except RouteInfeasible:
             if baseline is None:
                 raise
             order = baseline
@@ -594,6 +626,8 @@ def plan_tracks(records: Sequence[Mapping[str, Any]], *, mode: str = "auto",
         method = f"beam search width {beam_width} with directional segment improvement"
         optimal = False
     total = _order_cost(order, costs, nodes)
+    if not math.isfinite(total):
+        raise RouteInfeasible('No complete path satisfies the selected route constraints')
     baseline_cost = _order_cost(baseline, costs, nodes) if baseline is not None else None
     reports = []
     used = {order[0]}
@@ -657,7 +691,9 @@ def plan_tracks(records: Sequence[Mapping[str, Any]], *, mode: str = "auto",
                         "max_tempo_change_per_deck": limit,
                         "tempo_ramp_max_change_per_deck": ramp_limit,
                         "allow_tempo_reset": allow_tempo_reset,
-                        "all_tracks_once": True, "seed": seed},
+                        "all_tracks_once": True, "seed": seed,
+                        **({'required_edges':sorted((ids[a],ids[b]) for a,b in required)} if required else {}),
+                        **({'forbidden_edges':sorted((ids[a],ids[b]) for a,b in forbidden)} if forbidden else {})},
         "tempo_reset_count": reset_count,
         "tempo_ramp_count": sum(report["tempo"].get("technique") == "tempo_ramp" for report in reports),
         "render_readiness": "needs_transition_review" if reset_count else "candidate_pending_grid_and_phrase_review",

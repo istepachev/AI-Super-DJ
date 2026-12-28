@@ -8,6 +8,7 @@ Analysis audio, records and model weights live outside the source repository.
 from __future__ import annotations
 
 import hashlib
+from copy import deepcopy
 import importlib.metadata
 import json
 import math
@@ -19,9 +20,10 @@ import urllib.request
 from typing import Any, Mapping
 
 import numpy as np
+from .audio import decoded_scope
 
 SCHEMA_VERSION = 1
-ANALYSIS_VERSION = "superdj-analysis-1.7"
+ANALYSIS_VERSION = "superdj-analysis-1.9-multiband-native-onset-grid"
 _TRACKERS = {}
 SAMPLE_RATE = 22050
 HOP = 512
@@ -108,11 +110,18 @@ def prepare_beat_model(checkpoint: str = "final0", *, cache_dir: str | Path | No
 
 
 def _decode(path: Path, cache: Path, ffmpeg: str) -> tuple[Path, np.memmap]:
-    from .audio import decode_f32_file
+    from .audio import decode_f32_file, decoded_artifact
+    from .execution import current
     fd, name = tempfile.mkstemp(prefix="analysis-", suffix=".f32", dir=cache)
     os.close(fd)
     temporary = Path(name)
     try:
+        if current() is not None and not current().persistent:
+            decoded = decoded_artifact(path, sample_rate=SAMPLE_RATE, ffmpeg=ffmpeg)
+            # The outer analysis lease owns this immutable, hash-verified
+            # decoder PCM until the mapping closes. The unique empty marker
+            # still provides a collision-free path for the beat model's NPY.
+            return temporary, np.memmap(decoded['path'], dtype='<f4', mode='r')
         decode_f32_file(path, temporary, sample_rate=SAMPLE_RATE, ffmpeg=ffmpeg)
         return temporary, np.memmap(temporary, dtype="<f4", mode="r")
     except BaseException:
@@ -410,6 +419,11 @@ def _robust_tempo(beats: np.ndarray) -> dict[str, Any]:
 
 def refine_tempo_record(record: Mapping[str, Any]) -> dict[str, Any]:
     """Cheap upgrade of already measured beat times; no audio/model is rerun."""
+    from .native_onset_grid import confirmed_record
+    if confirmed_record(record):
+        # A rounded coarse-model tempo must not overwrite the exact confirmed
+        # full-source phase/period identity on history/checkpoint resume.
+        return dict(record)
     result = dict(record)
     tempo = _robust_tempo(np.asarray(record.get("beats", []), dtype=float))
     result["bpm"] = tempo["bpm"]
@@ -420,6 +434,41 @@ def refine_tempo_record(record: Mapping[str, Any]) -> dict[str, Any]:
                             "tempo_refinement_version": ANALYSIS_VERSION,
                             "tempo_refinement_source": "original full-track detected beats; no audio inference repeated"}
     return result
+
+
+def refine_native_grid_record(record: Mapping[str, Any], *, ffmpeg: str = 'ffmpeg') -> dict[str, Any]:
+    """Run the same automatic native source review on archived model records.
+
+    No neural inference is claimed rerun. Existing structural proposals are
+    reindexed only if their physical source position still belongs to the new
+    quarter lattice; unresolved old proposals are kept separately.
+    """
+    from .native_onset_grid import confirmed_record,review_source_path,apply_model_review,remap_structural_cues
+    from .audio import ffmpeg_executable
+    out=deepcopy(dict(record));grid=out.get('grid') or {}
+    if confirmed_record(out) or out.get('grid_status')!='model_predicted' or grid.get('human_reviewed') or out.get('kick_evidence'):
+        return out
+    source=Path(out['path']).resolve(strict=True);source_hash=(out.get('provenance') or {}).get('source_sha256')
+    if not source_hash or _sha256(source)!=source_hash:raise ValueError('Saved source model record no longer matches original source bytes')
+    old_b=out.get('beats') or [];old_d=out.get('downbeats') or [];meter=grid.get('metrical_decode') or {}
+    review=review_source_path(source,ffmpeg_executable(ffmpeg),old_b,old_d,out.get('bpm'),source_sha256=source_hash,
+        model_meter_accepted=meter.get('accepted') is True and meter.get('meter')==4,
+        model_duration=float(out.get('duration',out.get('duration_seconds'))))
+    diagnostic_keys={'bpm','bpm_before_quantisation_refinement','tempo_inlier_fraction','local_bpm_p05','local_bpm_p95','tempo_method',
+        'confidence','regularity','onset_alignment','meter','meter_consistency','timing_jitter_seconds','interval_outlier_fraction',
+        'downbeat_alignment_max_seconds','downbeat_alignment_median_seconds','confidence_kind','warning'}
+    old_info={k:v for k,v in grid.items() if k not in diagnostic_keys};old_diag={k:v for k,v in grid.items() if k in diagnostic_keys}
+    old_diag['confidence']=float(out.get('grid_confidence') or 0.)
+    beats,downbeats,info,diag,review=apply_model_review(review,old_b,old_d,old_info,old_diag)
+    out['native_onset_grid']=review
+    if review.get('auto_applied'):
+        out['beats']=beats;out['downbeats']=downbeats;out['bpm']=review['corrected_bpm']
+        out['duration']=out['duration_seconds']=review['source_frames']/review['source_sample_rate']
+        out['grid']={**info,**diag};out['grid_confidence']=old_diag['confidence']
+        out['cue_candidates'],out['native_onset_unresolved_cues']=remap_structural_cues(out.get('cue_candidates') or [],review)
+        out['provenance']={**out.get('provenance',{}),'native_onset_refresh_version':ANALYSIS_VERSION,
+            'native_onset_grid_binding_sha256':review['binding_sha256'],'native_onset_refresh_method':'original source remeasured; historical neural model retained'}
+    return out
 
 
 def _grid_diagnostics(beats: np.ndarray, downbeats: np.ndarray, features: dict[str, Any]) -> dict[str, Any]:
@@ -544,6 +593,7 @@ def _cue_candidates(beats: np.ndarray, downbeats: np.ndarray, features: dict[str
     return sorted(selected, key=lambda row: row["time"])
 
 
+@decoded_scope()
 def analyze_track(path: str | Path, *, ffmpeg: str = "ffmpeg", cache_dir: str | Path | None = None,
                   backend: str = "librosa", checkpoint: str = "final0", device: str = "cpu",
                   grid: Mapping[str, Any] | None = None, track_id: str | None = None,
@@ -660,6 +710,30 @@ def analyze_track(path: str | Path, *, ffmpeg: str = "ffmpeg", cache_dir: str | 
             if grid_info["human_reviewed"] and diagnostics["meter_declared"] in (3, 4):
                 diagnostics["meter"] = diagnostics["meter_declared"]
                 diagnostics["meter_method"] = "explicit human-reviewed import"
+        native_review=None
+        if grid is None and backend=='beat_this':
+            from .native_onset_grid import review_source_path,apply_model_review
+            from .execution import phase
+            meter=grid_info.get('metrical_decode') or {}
+            with phase('native_onset_grid'):
+                native_review=review_source_path(source,ffmpeg,beats,downbeats,diagnostics.get('bpm'),source_sha256=source_hash,
+                    model_meter_accepted=meter.get('accepted') is True and meter.get('meter')==4,model_duration=duration)
+                b,d,grid_info,diagnostics,native_review=apply_model_review(native_review,beats,downbeats,grid_info,diagnostics)
+                beats=np.asarray(b,dtype=float);downbeats=np.asarray(d,dtype=float)
+            if native_review.get('auto_applied'):
+                duration=native_review['source_frames']/native_review['source_sample_rate']
+            if current():current().count('native_onset_grid_applied' if native_review.get('auto_applied') else 'native_onset_grid_retained_model')
+        elif grid is not None and grid_info.get('human_reviewed') and diagnostics.get('meter_declared')==4:
+            from .native_onset_grid import review_source_path,bind_reviewed_source_clock
+            from .execution import phase
+            with phase('native_onset_grid_reviewed_equivalence'):
+                native_review=review_source_path(source,ffmpeg,beats,downbeats,diagnostics.get('bpm'),source_sha256=source_hash,
+                    model_meter_accepted=True,model_duration=duration)
+                native_review=bind_reviewed_source_clock(native_review,beats,downbeats,grid_info)
+            # Never replace the reviewed beat, bar or CUE values. Only an
+            # independently equivalent source clock can protect these anchors
+            # from a second local body-family calibration.
+            if current():current().count('native_onset_reviewed_grid_protected' if native_review.get('auto_applied') else 'native_onset_reviewed_grid_legacy')
         rms = float(np.sqrt(np.mean(features["rms"].astype(np.float64) ** 2)))
         rms_db = 20 * math.log10(max(rms, 1e-12))
         chroma_descriptor = features["chroma_sum"] / max(float(features["chroma_sum"].sum()), 1e-12)
@@ -669,12 +743,26 @@ def analyze_track(path: str | Path, *, ffmpeg: str = "ffmpeg", cache_dir: str | 
         warnings = ["Key and grid confidence are heuristic diagnostics, not calibrated probabilities.",
                     "Phrase boundaries are estimates; 8/16/32 bar grouping is not musical ground truth.",
                     "Sustained midband proxy is not a vocal detector."]
+        if native_review and native_review.get('auto_applied') and not native_review.get('reviewed_grid_preserved'):
+            warnings.append('Native quarter clock independently confirmed from causal source fronts. Inferred/ambiguous quarters are not observed kicks; actual output checks remain required.')
+        elif native_review and native_review.get('reviewed_grid_preserved'):
+            warnings.append('Explicit reviewed quarter/bar anchors were independently confirmed within the existing tolerance and preserved exactly; actual output checks remain required.')
         predictions = infer(source, cache, cue_config) if cue_config else None
         if cue_backend == "hybrid" and not cue_config:
             warnings.append("CUE-DETR is not configured: audio structure/grid fusion executed without the neural cue model.")
         cues = _cue_candidates(beats, downbeats, features, duration, grid_info["status"],
             {**diagnostics, "neural_downbeat_probability_by_beat": grid_info.get("neural_downbeat_probability_by_beat", [])}, grid)
         cues = hybrid_candidates(cues, downbeats, features, duration, predictions, meter=diagnostics.get("meter"))
+        if native_review and native_review.get('auto_applied') and not native_review.get('reviewed_grid_preserved'):
+            # Existing CUE functions retain a six-decimal view internally.
+            # Restore the exact native sample-bound anchor without moving the
+            # structural proposal or its raw model/novelty evidence.
+            indices=set(native_review['downbeat_indices'])
+            for cue in cues:
+                i=int(np.argmin(np.abs(beats-float(cue['time']))))
+                if abs(float(beats[i])-float(cue['time']))<=1e-6 and (cue.get('grid_anchor')!='downbeat' or i in indices):
+                    cue['time']=cue['seconds']=float(beats[i]);cue['beat_index']=i
+                    cue['native_source_sample']=native_review['corrected_beat_samples'][i]
         vocals = separate(source, source_hash, cache, stem_config, ffmpeg) if stem_config else None
         voice_profile = (vocals or {}).get("profile", [])
         def vocal_risk(time):
@@ -696,15 +784,17 @@ def analyze_track(path: str | Path, *, ffmpeg: str = "ffmpeg", cache_dir: str | 
             warnings.append("Downbeat predictions do not align to beat predictions within 100ms.")
         if diagnostics["confidence"] < 0.75:
             warnings.append("Timing needs review before a strict beat/bar-aligned render.")
+        native_applied=bool(native_review and native_review.get('auto_applied'))
         record = {"schema_version": SCHEMA_VERSION, "id": track_id or source_hash[:16], "path": str(source),
-                  "duration": round(duration, 6), "duration_seconds": round(duration, 6),
+                  "duration": float(duration) if native_applied else round(duration, 6), "duration_seconds": float(duration) if native_applied else round(duration, 6),
                   "bpm": diagnostics["bpm"], "bpm_confidence": round(diagnostics["confidence"] * diagnostics.get("tempo_inlier_fraction", 0), 4),
                   "tempo_alternatives": [diagnostics["bpm"] / 2, diagnostics["bpm"] * 2] if diagnostics["bpm"] else [],
                   **_key(features["chroma_sum"]), **_set_arc_evidence(features),
                   "rms_dbfs": round(rms_db, 3), "spectral_centroid_hz": round(float(np.mean(features["centroid"])), 3),
                   "embedding": {"values": [round(float(value), 6) for value in descriptor],
                                 "method": "handcrafted complete-track chroma, spectral and rhythm descriptor; not a learned embedding"},
-                  "beats": [round(float(value), 6) for value in beats], "downbeats": [round(float(value), 6) for value in downbeats],
+                  "beats": [float(value) if native_applied else round(float(value), 6) for value in beats],
+                  "downbeats": [float(value) if native_applied else round(float(value), 6) for value in downbeats],
                   "cue_candidates": cues,
                   "vocal_stem": vocals,
                   "structure": [{"time": round(float(t), 6),
@@ -722,6 +812,9 @@ def analyze_track(path: str | Path, *, ffmpeg: str = "ffmpeg", cache_dir: str | 
                                  "model_code_and_weights_license": "MIT (upstream README assertion)" if model_path else None,
                                  "model_license_source": MODEL_LICENSE_SOURCE if model_path else None,
                                  "librosa_version": importlib.metadata.version("librosa")}}
+        if native_review is not None:
+            record['native_onset_grid']=native_review
+            if native_review.get('binding_sha256'):record['provenance']['native_onset_grid_binding_sha256']=native_review['binding_sha256']
         record_path.parent.mkdir(parents=True, exist_ok=True)
         fd, name = tempfile.mkstemp(prefix=cache_key + "-", suffix=".partial", dir=record_path.parent)
         os.close(fd)

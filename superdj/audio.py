@@ -5,10 +5,13 @@ depend on libsndfile's codec build, audioread, or a worker's PATH.
 """
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import threading
 
 import numpy as np
 
@@ -19,6 +22,79 @@ AUDIO_EXTENSIONS = frozenset({
     '.ac3', '.eac3', '.mka', '.webm', '.dsf', '.dff',
 })
 DECODER_VERSION = 'ffmpeg-f32-first-audio-v1'
+_decoded_scope = ContextVar('superdj_decoded_scope', default=None)
+
+
+@contextmanager
+def decoded_scope():
+    """Keep exact temporary decoder PCM for a source operation and its workers.
+
+    Nested scopes share the outer lease. An explicitly unscoped descriptor
+    preserves its historical run lifetime, even if a scoped reader overlaps it.
+    A descriptor acquired in a scope must not be used beyond that scope.
+    Persistent caches retain their existing ownership and lifetime.
+    """
+    from .execution import current
+    session = current()
+    parent = _decoded_scope.get()
+    if session is None or session.persistent or (parent and parent['session'] is session and parent['active']):
+        yield
+        return
+    scope = {'session': session, 'active': True, 'keys': set()}
+    token = _decoded_scope.set(scope)
+    try:
+        yield
+    finally:
+        _decoded_scope.reset(token)
+        with session.lock:
+            scope['active'] = False
+            keys = tuple(scope['keys'])
+        for key in keys:
+            # Use the same key lock as the producer: a new reader cannot
+            # acquire a descriptor between the last release and unlink.
+            with session.decode_locks[key]:
+                with session.lock:
+                    remaining = session.decode_leases[key] - 1
+                    if remaining:
+                        session.decode_leases[key] = remaining
+                        continue
+                    del session.decode_leases[key]
+                    if key in session.decode_retained:
+                        continue
+                directory = session.work.resolve() / 'decoded'
+                path = directory / (key + '.f32')
+                # Only this exact run-owned decoder artifact is disposable.
+                # A changed/junction directory must never redirect cleanup.
+                try:
+                    if directory.resolve() != directory or path.is_symlink():
+                        continue
+                    size = path.stat().st_size
+                    path.unlink()
+                except FileNotFoundError:
+                    size = 0
+                except OSError:
+                    # Preserve a still-open/unremovable artifact for the next
+                    # lease or the normal run cleanup; do not mask an error.
+                    session.count('decode_scope_cleanup_deferred')
+                    continue
+                session.memo.pop(('decode', key), None)
+                if size:
+                    session.count('decode_scope_releases')
+                    with session.lock:
+                        session.metrics['counts']['decode_scope_released_bytes'] = (
+                            session.metrics['counts'].get('decode_scope_released_bytes', 0) + size)
+
+
+def _lease_decode(session, key):
+    if session.persistent:
+        return
+    scope = _decoded_scope.get()
+    with session.lock:
+        if scope is None or scope['session'] is not session or not scope['active']:
+            session.decode_retained.add(key)
+        elif key not in scope['keys']:
+            scope['keys'].add(key)
+            session.decode_leases[key] = session.decode_leases.get(key, 0) + 1
 
 
 def ffmpeg_executable(value: str | Path | None = None) -> str:
@@ -103,7 +179,6 @@ def decode_mono(source, *, sample_rate=22050, ffmpeg=None) -> np.ndarray:
 def decoded_artifact(source, *, sample_rate=22050, channels=1, ffmpeg=None):
     """One exact decode per content/format, also shared with model subprocesses."""
     from .execution import current, key_for, cached, sha256
-    import threading
     session = current()
     if session is None:
         raise RuntimeError('Shared decoding requires a run-owned execution session')
@@ -114,6 +189,9 @@ def decoded_artifact(source, *, sample_rate=22050, channels=1, ffmpeg=None):
     with session.lock:
         lock = session.decode_locks.setdefault(key, threading.Lock())
     with lock:
+        # Register before producing so an interrupted or over-budget
+        # producer's partial raw artifact is also retired by the lease.
+        _lease_decode(session, key)
         descriptor = session.memo.get(('decode', key))
         if descriptor:
             try:

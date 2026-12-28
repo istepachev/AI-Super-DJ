@@ -15,12 +15,14 @@ def _records(path):
 
 
 def _playlist(args):
+    if getattr(args, '_programme_playlist', None) is not None:
+        return args._programme_playlist
     if args.playlist:
         return read_json(args.playlist)
     from .storage_budget import validate_storage_path
     validate_storage_path(args.work)
     seed = args.seed if args.seed is not None else random.SystemRandom().randrange(2**32)
-    playlist = select_tracks(args.folder, args.count, seed,allow_repeats=getattr(args,'allow_repeats',False))
+    playlist = select_tracks(args.folder, args.count if args.count is not None else 15, seed,allow_repeats=getattr(args,'allow_repeats',False))
     write_json(Path(args.work) / "playlist.json", playlist)
     return playlist
 
@@ -34,7 +36,8 @@ def analyze(args, on_analyzed=None):
         index, track = index_track
         print(f"Analyzing {index}/{len(playlist['tracks'])}: {Path(track['path']).name}", flush=True)
         result = analyze_track(track["path"], track_id=track["id"], ffmpeg=args.ffmpeg,
-            backend=args.backend, cache_dir=args.cache, checkpoint=args.checkpoint, device=args.device,
+            backend=args.backend, cache_dir=getattr(args, '_analysis_checkpoint', args.cache),
+            checkpoint=args.checkpoint, device=args.device,
             grid=overrides.get(track["id"]), allow_model_download=args.download_model)
         if track.get('playback_intent') is not None:
             from .playtime_policy import playback_intent
@@ -56,7 +59,7 @@ def analyze(args, on_analyzed=None):
     return records
 
 
-def plan(args, records=None):
+def plan(args, records=None, *, route=None, section_ranges=None):
     from .planner import plan_tracks
     from .cues import runtime_config
     from .defaults import planning_defaults,playback_defaults
@@ -68,11 +71,14 @@ def plan(args, records=None):
         target_play_seconds=getattr(args,'track_play_seconds',None))
     records = records if records is not None else _records(args.records)
     order = read_json(args.fixed_order) if args.fixed_order else None
-    result = plan_tracks(records, mode=args.mode, fixed_order=order, first_id=args.first, last_id=args.last,
-                         seed=args.seed or 0, energy_arc=preferences['energy_arc'],
+    route = route or {}
+    result = plan_tracks(records, mode=route.get('mode',args.mode), fixed_order=route.get('fixed_order',order),
+                         first_id=route.get('first_id',args.first), last_id=route.get('last_id',args.last),
+                         seed=route.get('seed',args.seed or 0), energy_arc=preferences['energy_arc'],
                          harmonic_mode=preferences['harmonic_mode'], max_tempo_change=args.max_tempo_change,
-                         tempo_ramp_max_change=args.tempo_ramp_max_change,
-                         allow_tempo_reset=not args.no_tempo_reset)
+                         tempo_ramp_max_change=route.get('tempo_ramp_max_change',args.tempo_ramp_max_change),
+                         allow_tempo_reset=route.get('allow_tempo_reset',not args.no_tempo_reset),
+                         **({'required_edges':route.get('required_edges',()),'forbidden_edges':route.get('forbidden_edges',())} if route else {}))
     if args.transition_overrides:
         import math
         overrides = read_json(args.transition_overrides)
@@ -119,15 +125,26 @@ def plan(args, records=None):
         curve_profile_status=('configured DJ Zhilin reference; validated during mixing'
             if runtime.get('zhilin_profile') else 'packaged approved DJ Zhilin reference; validated during mixing')
             if preferences['style'] == 'zhilin' else 'ordinary SYNC band curves')
-    from .compact import arrange_sync
+    from .compact import arrange_sync,CompactRouteRefusal
+    if route.get('anchor_plan') and section_ranges is None:
+        from .programme import retained_geometry
+        section_ranges=retained_geometry(result,route)
     if all(row.get('downbeats') and row.get('duration', row.get('duration_seconds')) for row in records):
-        result = arrange_sync(result, records, zhilin=preferences['style'] == 'zhilin', ffmpeg=getattr(args, 'ffmpeg', None),
-            **{k:playback[k] for k in ['target_play_seconds','maximum_play_seconds','allow_long_play']})
+        try:
+            result = arrange_sync(result, records, zhilin=preferences['style'] == 'zhilin', ffmpeg=getattr(args, 'ffmpeg', None),
+                **({'prefer_native_fronts': True} if getattr(args, 'rolling_storage', False) else {}),
+                **({'section_ranges': section_ranges} if section_ranges is not None else {}),
+                **({'sample_rate':args.sample_rate} if route and getattr(args,'sample_rate',None) else {}),
+                **{k:playback[k] for k in ['target_play_seconds','maximum_play_seconds','allow_long_play']})
+        except CompactRouteRefusal as error:
+            error.proposed_order=tuple(result['order']);raise
     else:
         result['section_warnings'] = ['Order-only plan: audio analysis/grid required before compact SYNC rendering']
     if result.get('sections'):
         from .playtime_policy import audit_playtime
-        result['playtime_audit'] = audit_playtime(result,records)
+        # Programme metadata proposals still pass the same stock gate before
+        # rendering; keep their rejected prediction for the outer pacing search.
+        result['playtime_audit'] = audit_playtime(result,records,require=not bool(route))
     write_json(Path(args.work) / "plan.json", result)
     sync_count = sum(edge.get('transition_policy') == 'sync' for edge in result['edges'])
     print(f"Planned {len(result['order'])} tracks; {sync_count} shared-phase SYNC transitions; {result['method']}", flush=True)
@@ -154,6 +171,10 @@ def render(args, records=None, planned=None, prepared_data=None):
         raise FileExistsError("Output already exists; use a new name or --overwrite")
     records = records if records is not None else _records(args.records)
     planned = planned if planned is not None else read_json(args.plan)
+    rolling_storage = getattr(args, 'rolling_storage', False)
+    if rolling_storage and not args.no_mp3:
+        raise ValueError('Rolling storage requires FLAC-only delivery')
+    compression = {'replay_pcm': True, 'compressed_pcm': True} if rolling_storage else {}
     from .minimum_timeline import native_records, native_plan, native_prepared
     records, planned = native_records(records), native_plan(planned)
     validate_transition_policy(planned, allow_hard_cut=args.allow_hard_cut,
@@ -168,12 +189,28 @@ def render(args, records=None, planned=None, prepared_data=None):
             beats = edge.get('overlap_beats') or edge.get('overlap_bars',32)*4
             expected -= shared_clock(by_id[edge['from']]['bpm'],by_id[edge['to']]['bpm'],beats,args.sample_rate)['duration_seconds']
         if expected>0:
-            admit_master(round(expected*args.sample_rate),args.sample_rate)
+            if rolling_storage or planned.get('programme_request'):
+                # The actual mastering admission runs after the verified
+                # premix and retirement of its reproducible deck artifacts.
+                admit_master(round(expected*args.sample_rate),args.sample_rate,check_storage=False, **compression)
+            else:
+                admit_master(round(expected*args.sample_rate),args.sample_rate, **compression)
     # Preserve previous intermediates when a user deliberately repeats a run.
     if (work / "premix.wav").exists():
         work = work / ("run_" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S_%f"))
         work.mkdir(parents=True, exist_ok=False)
-    if prepared_data is not None:
+    prepare_on_demand = None
+    if rolling_storage:
+        from functools import partial
+        from .adapters import single_preparation
+
+        profiles = read_json(args.noise_profiles) if args.noise_profiles else None
+        supplied = prepared_data or (read_json(args.prepared) if args.prepared else {})
+        prepared = {identity: value for identity, value in supplied.items() if value is not None}
+        prepare_on_demand = partial(single_preparation, audamcp=args.audamcp, ffmpeg=args.ffmpeg,
+                                    ffprobe=args.ffprobe, git=args.git, noise_profiles=profiles,
+                                    sample_rate=args.sample_rate)
+    elif prepared_data is not None:
         prepared = prepared_data
     elif args.prepared:
         prepared = read_json(args.prepared)
@@ -184,7 +221,8 @@ def render(args, records=None, planned=None, prepared_data=None):
                                   sample_rate=args.sample_rate)
     prepared = native_prepared(prepared, work / 'native_prepared')
     from .adapters import measure_prepared
-    measure_prepared(records, prepared, work, ffmpeg=args.ffmpeg, ffprobe=args.ffprobe)
+    measure_prepared([row for row in records if row['id'] in prepared] if rolling_storage else records,
+                     prepared, work, ffmpeg=args.ffmpeg, ffprobe=args.ffprobe)
     write_json(work / 'effective_plan.json', planned)
     write_json(work / 'effective_records.json', records)
     write_json(work / "prepared.json", prepared)
@@ -206,29 +244,63 @@ def render(args, records=None, planned=None, prepared_data=None):
                                sync_max_change=args.sync_max_change,
                                sync_transition_bars=args.sync_transition_bars,
                                bridge_overlap_beats=args.bridge_overlap_beats,
+                               **({'allow_native_attack_preservation': True}
+                                  if getattr(args, 'retain_native_attacks', False) else {}),
+                               **({'rolling_storage': True, 'prepare_on_demand': prepare_on_demand}
+                                  if rolling_storage else {}),
                                progress=lambda s: print(s, flush=True))
+    if rolling_storage:
+        prepared.update({clip['id']: clip.pop('rolling_preparation') for clip in rendered['tracks']
+                         if 'rolling_preparation' in clip})
     write_json(work / 'effective_plan.json', planned)
     write_json(work / 'effective_records.json', records)
     write_json(work / 'prepared.json', prepared)
     write_json(work / "render.json", rendered)
     if len(rendered["tracks"]) != len(records) or len({t["id"] for t in rendered["tracks"]}) != len(records):
         raise RuntimeError("Render did not preserve every track exactly once")
-    master_path = work / "master.wav"
+    if planned.get('programme_request'):
+        from .programme import require_actual, assert_new_sources
+        require_actual(planned,records,rendered)
+        from .cues import runtime_config
+        if not runtime_config().get('delivery_root') and planned['programme_request'].get('automatic_selection') and not planned['programme_request'].get('allow_repeats'):
+            assert_new_sources(records)
+    master_path = work / ("master.flac" if rolling_storage else "master.wav")
     from .resources import admit_master
     from .execution import current
-    admission = admit_master(rendered['total_frames'],rendered['sample_rate'])
+    if planned.get('programme_request') and getattr(args,'_programme_work_root',None):
+        # A complete, independently witnessed premix is the only PCM needed by
+        # mastering and its rhythm/export checks. Retire this run's reproducible
+        # deck files before the actual (unchanged) mastering storage admission.
+        from .programme_cleanup import retire_completed_pcm
+        retire_completed_pcm(args._programme_work_root,work,rendered,
+                             analysis_root=Path(args._analysis_checkpoint) if rolling_storage else None)
+    elif rolling_storage and getattr(args, '_analysis_checkpoint', None):
+        from .programme_cleanup import retire_rolling_analysis
+        retire_rolling_analysis(work, Path(args._analysis_checkpoint), rendered)
+    admission = admit_master(rendered['total_frames'],rendered['sample_rate'], **compression)
     if current():
         current().metrics['master_admission'] = admission
     print("Mastering the complete set", flush=True)
     with phase('mastering_wall'):
         mastered = master_set(premix, master_path, work, bitwize=args.bitwize, git=args.git,
-                              target_lufs=args.target_lufs, ceiling_db=-1.5)
+                              target_lufs=args.target_lufs, ceiling_db=-1.5, **compression)
     from .finishing import finish_verified
     print("Checking mastered rhythm and exporting verified FLAC/MP3 files", flush=True)
+    export_limit = {}
+    if rolling_storage and current():
+        from shutil import disk_usage
+        from .storage_budget import StorageLimitError
+        budget = current().work_budget
+        allowance = min(budget.maximum-budget.check(), disk_usage(directory).free)-8*1024**2
+        if allowance <= 0:
+            raise StorageLimitError('No admitted extent for the verified final FLAC')
+        export_limit['maximum_flac_bytes'] = allowance
     with phase('finalization_wall'):
         mastered['rhythm_preservation'], exported = finish_verified(
             premix, master_path, rendered, directory, args.name, ffmpeg=args.ffmpeg,
-            ffprobe=args.ffprobe, mp3=not args.no_mp3, overwrite=args.overwrite)
+            ffprobe=args.ffprobe, mp3=not args.no_mp3, overwrite=args.overwrite, **export_limit)
+    if rolling_storage:
+        master_path.unlink()
     manifest = {"schema_version": 1, "created_utc": datetime.now(timezone.utc).isoformat(),
                 "selection_and_analysis": records, "plan": planned, "preparation": prepared,
                 "render": rendered, "mastering": mastered, "exports": exported,
@@ -247,6 +319,11 @@ def render(args, records=None, planned=None, prepared_data=None):
     cue=make_cue(manifest)
     ready=runtime_config().get('delivery_root')
     if ready:
+        strict_programme = (planned.get('programme_request', {}).get('automatic_selection')
+                            and not planned['programme_request'].get('allow_repeats'))
+        if strict_programme or getattr(args, '_require_unused_sources', False):
+            from .programme import assert_new_sources
+            assert_new_sources(records)
         manifest['delivery']=publish_pair(exported['flac']['path'],cue,ready)
         write_json(directory/f'{args.name}_manifest.json',manifest)
     history_result=register_manifest(manifest,manifest_path=directory/f'{args.name}_manifest.json')
@@ -317,7 +394,7 @@ def _source(parser):
     group = parser.add_mutually_exclusive_group(required=True)
     group.add_argument("--playlist", help="Private JSON {tracks:[{id,path}]}")
     group.add_argument("--folder", help="Recursively select random audio files")
-    parser.add_argument("--count", type=int, default=15)
+    parser.add_argument("--count", type=int, default=None, help="Track count (default 15 for ordinary random folder selection)")
     parser.add_argument("--seed", type=int)
     parser.add_argument("--backend", choices=("beat_this", "librosa"), default="beat_this")
     parser.add_argument("--cache")
@@ -567,6 +644,15 @@ def _playback_options(parser):
     parser.add_argument('--track-play-seconds',type=float,help='Time between CUE starts: ordinary 180–240s; longer values require --long-play; full deck separately capped')
 
 
+def _programme_options(parser):
+    parser.add_argument('--duration-seconds',type=float,
+                        help='Opt in to an approximate verified programme duration (±10%%), strict 80%% ordinary chapters; automatic folder selection can replan with reserves')
+    parser.add_argument('--reserve-count',type=int,
+                        help='Initial/next bounded batches of unused automatic folder reserves (0–32); requires --duration-seconds')
+    parser.add_argument('--max-chapter-exceptions',type=int,
+                        help='Additional explicit cap on chapters outside 180–240s; requires --duration-seconds')
+
+
 def _rendering(parser):
     parser.add_argument("--sample-rate", type=int, default=44100, help=argparse.SUPPRESS)
     parser.add_argument("--output", required=True)
@@ -599,6 +685,10 @@ def _rendering(parser):
     parser.add_argument("--bridge-overlap-beats", type=float, default=8.0,
                         help="Echo bridge length in incoming beats (4 to 32), not a beatmatched phrase")
     parser.add_argument("--no-mp3", action="store_true")
+    parser.add_argument("--rolling-storage", action="store_true",
+                        help="Use two live decks and verified rolling premix for FLAC-only rendering")
+    parser.add_argument("--retain-native-attacks", action="store_true",
+                        help="Allow verified original attack and bass samples when stretching loses their identity")
     parser.add_argument("--overwrite", action="store_true")
 
 
@@ -618,6 +708,7 @@ def _main(argv=None):
     mp.add_argument("--harmonic-mode", choices=HARMONIC_MODES, default=None)
     mp.add_argument("--energy-arc", choices=ENERGY_ARCS, default=None)
     _playback_options(mp)
+    _programme_options(mp)
     mp.add_argument('--allow-repeats',action='store_true',help='Explicitly allow previously used sources in automatic folder selection')
     mp.add_argument("--keep-order", action="store_true", help="Keep supplied file order")
     mp.add_argument("--output")
@@ -625,6 +716,8 @@ def _main(argv=None):
     mp.add_argument("--work", help=argparse.SUPPRESS)
     mp.add_argument("--cache", help="Opt in to a persistent content cache outside the repository")
     mp.add_argument("--no-cache", action="store_true", help="Use temporary scratch only; remove it after the run")
+    mp.add_argument("--rolling-storage", action="store_true", help="Render one pair of decks at a time")
+    mp.add_argument("--retain-native-attacks", action="store_true", help="Allow verified native attack preservation")
     mp.add_argument('--cache-max-gib', type=float, help='Maximum persistent cache size; default 50 GiB, no unlimited mode')
     mp.add_argument('--scratch-root', help='Temporary working folder, preferably outside cloud sync')
     mp.add_argument('--scratch-max-gib', type=float, help='Maximum temporary working storage; default 64 GiB')
@@ -697,6 +790,7 @@ def _main(argv=None):
     runp = subs.add_parser("run")
     runp.add_argument("--work", required=True)
     _audio(runp); _source(runp); _planning(runp, seed=False); _rendering(runp)
+    _programme_options(runp)
     djp = subs.add_parser("archive-audit", help="Read-only project archive project/CUE/export audit")
     djp.add_argument("--project", required=True, help="Native .djs archive; never modified")
     djp.add_argument("--cue", help="Exported CUE chapters")
@@ -737,7 +831,7 @@ def _main(argv=None):
         print(json.dumps(configure(args.action), ensure_ascii=False, indent=2))
     elif args.command == "make":
         from .make import make
-        make(args)
+        return make(args)
     elif args.command == 'revise':
         from .revision import revise
         revise(args)
@@ -776,15 +870,23 @@ def _main(argv=None):
         from .execution import execution, current
         from .cues import runtime_config
         runtime = runtime_config()
+        from .programme import request_from_args,run_playlist
+        request=request_from_args(args)
+        programme_playlist=run_playlist(args,request) if request else None
+        args._require_unused_sources = _playlist(args).get('require_unused_sources') is True
         resources = None
         if current() is None:
             from .resources import preflight
             from .defaults import playback_defaults
+            probes={str(Path(r['path']).resolve()):(r['duration_seconds'],r['sample_rate'])
+                    for r in (programme_playlist or {}).get('programme',{}).get('source_probes',[])}
             resources = preflight([row['path'] for row in _playlist(args)['tracks']], output=args.output,
                 scratch=args.work, cache=args.cache, jobs=runtime.get('jobs'),
                 cpu_jobs=runtime.get('cpu_jobs'),
                 devices=runtime.get('gpu_devices',()), ffprobe=args.ffprobe, sample_rate=args.sample_rate,
-                target_play_seconds=playback_defaults(long_play=args.long_play,target_play_seconds=args.track_play_seconds)['target_play_range_seconds'][1])
+                rolling_storage=args.rolling_storage,
+                target_play_seconds=playback_defaults(long_play=args.long_play,target_play_seconds=args.track_play_seconds)['target_play_range_seconds'][1],
+                **({'probe':lambda p:probes[str(Path(p).resolve())]} if probes else {}))
         from .reporting import archive_existing_report
         archive_existing_report(Path(args.output)/'performance.json')
         with execution(args.cache, jobs=resources['jobs'] if resources else 1,
@@ -796,11 +898,20 @@ def _main(argv=None):
                 session.resource_policy=resources.get('memory_policy',session.resource_policy)
                 session.preparation_overlap = resources['preparation_overlap']
             args.cache = str(session.root)
+            if request:
+                from .programme import run as run_programme
+                return run_programme(args,programme_playlist,request,session)
+            if args.rolling_storage:
+                args._analysis_checkpoint = str(Path(args.work).resolve()/'analysis-checkpoint')
             from .pipeline import PreparationPipeline
-            pipeline = PreparationPipeline(args, session) if not args.prepared and session.preparation_overlap else None
+            pipeline = (PreparationPipeline(args, session)
+                        if not args.prepared and not args.rolling_storage and session.preparation_overlap else None)
             try:
                 with session.phase('analysis_wall'):
                     records = analyze(args, on_analyzed=pipeline.submit if pipeline else None)
+                if args.rolling_storage and args._require_unused_sources and args.mode == 'auto':
+                    from .rolling_route import render_unused_folder
+                    return render_unused_folder(args, records, planner=plan, renderer=render)
                 with session.phase('planning_wall'):
                     planned = plan(args, records)
                 with session.phase('preparation_wait_wall'):

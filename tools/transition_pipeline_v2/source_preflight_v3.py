@@ -24,7 +24,7 @@ import numpy as np
 import soundfile as sf
 
 
-VERSION='source-preflight-v3.1'
+VERSION='source-preflight-v3.2'
 ENGINE_PINS={
     'attack_feasibility.py':'1add823b49d39b5aa3700a26de2e171196b5e8fe61415f407c6f01a14ba8a19b',
     'source_observability_fast.py':'0a3a21a7bfec6ea9192943c3656a142671e4706734047d394abd154db7814772',
@@ -40,9 +40,9 @@ STOCK_PINS={
     '_fine_rate_views':'fc3f73d333f1b934fbff91af532bc59889c795f6ceea7797db20a0a7c86258fc',
     '_timing_limit_exceeded':'4f7871eee376116e7a078096e435a5f552fd04e4cb955a8bd5ba5488d569db8f',
     'required_bass_views':'2c90fdf0d6fe289124451bc6af1151c5b04a31cffa525a3796dc6110e5336c79',
-    'transient_drift':'2e42071aecd20714d48e43d5b244d6a169ee7548c661b5319474add6cbb14569',
-    'calibrate_window':'ea2d0314baa1c8ad771fafa2986a78749ac73e0c067abb2e0a8cdba295f7dd3f',
-    'calibrate_render_windows':'32c81cb145e5ea825c1af2478a4f37deb39f1696d02a30122fadb9ce3a05f44b',
+    'transient_drift':'0791ededc11a5f985410f2c1314714314e6e6f966a648dcf9ca6c872ba09b3b1',
+    'calibrate_window':'f1b100da32a75f74d332105907a12e60fe4cf358f83ecf753b499d7dfad7629e',
+    'calibrate_render_windows':'714c4619862d802d4056462a0208958fc6e9c9bab393cc3b497d206688a052ae',
     'refine_with_native_clock_recovery':'e769741775ff9ec3a917c5784edf4bfe7322a7c28f6e759d09ed5558814269dd',
     'refine_source_controls':'6165dbc11053a971d507ff26ee4f68df78b01a6a653cdaa248e4289f7b7b64dd',
     'indexed_source_call':'7f487dfb3cf74ebbefea8777bc5a613683e50c82f9941da5e8137fa7e559daba',
