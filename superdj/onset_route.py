@@ -12,6 +12,7 @@ from numbers import Integral
 
 from . import attack_readback as rb
 from .attack_displacement import exact_projection
+from .derived_audio import derived_scope
 from .onset_sum import recheck_sum
 
 
@@ -97,6 +98,7 @@ def isolated(source, deck, frame, target, rate, *, extended=False):
     return dict(observations=observations, stable_range=[min(bounds), max(bounds)] if stable else None)
 
 
+@derived_scope(limit_bytes=16 * 1024**2)
 def follow(source, deck, other, master, row, rate):
     """Collect all three observations, including failures and opponent nulls."""
     if len(deck) != len(other) or len(deck) != len(master):

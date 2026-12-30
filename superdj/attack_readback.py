@@ -12,7 +12,10 @@ from functools import lru_cache
 from numbers import Integral
 
 import numpy as np
-from scipy.signal import butter, sosfiltfilt
+from scipy.signal import butter
+
+from .derived_audio import derived
+from .onset_filters import filter_stereo
 
 from .source_deck_fronts import _match
 
@@ -49,9 +52,11 @@ def _filter(rate):
 
 
 def _views(signal, rate):
-    return (np.diff(signal, axis=0),
-            np.diff(sosfiltfilt(_filter(rate), signal, axis=0), axis=0),
-            np.diff(signal, n=4, axis=0))
+    def compute():
+        return (np.diff(signal, axis=0),
+                np.diff(filter_stereo(_filter(rate), signal), axis=0),
+                np.diff(signal, n=4, axis=0))
+    return derived("attack_views", signal, (rate,), compute)
 
 
 def _delay(reference, observed, centre, rate, *, extended=False):
@@ -108,7 +113,9 @@ def _bands(rate):
 
 
 def _filtered(signal, rate):
-    return [np.diff(sosfiltfilt(filt, signal, axis=0), axis=0) for filt in _bands(rate)]
+    def compute():
+        return tuple(np.diff(filter_stereo(filt, signal), axis=0) for filt in _bands(rate))
+    return list(derived("attack_bands", signal, (rate,), compute))
 
 
 def _full_band(row):

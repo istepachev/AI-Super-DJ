@@ -10,7 +10,10 @@ from __future__ import annotations
 from functools import lru_cache
 
 import numpy as np
-from scipy.signal import butter, sosfiltfilt
+from scipy.signal import butter
+
+from .derived_audio import derived
+from .onset_filters import filter_stereo
 
 from . import attack_readback as rb
 
@@ -21,8 +24,10 @@ def _crossovers(rate):
 
 
 def _parts(track, rate):
-    low, high = [sosfiltfilt(sos, track, axis=0) for sos in _crossovers(rate)]
-    return np.stack((low, high-low, track-high), axis=-1)
+    def compute():
+        low, high = [filter_stereo(sos, track) for sos in _crossovers(rate)]
+        return np.stack((low, high-low, track-high), axis=-1)
+    return derived("attack_parts", track, (rate,), compute)
 
 
 def _fit(mixed, rival, rate):
