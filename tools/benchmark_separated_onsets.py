@@ -30,6 +30,7 @@ BANKS = {
     "holdout": ("pulse-holdout-v2.json", "63b00a4cfbf3ba5f5c4be55c761d8ac0bf4d0df58a6dcdcef1a0cfb0ff21320b"),
     "blind": ("pulse-holdout-v3.json", "8995cfa806b11da6fb515d28d6c9c06f95d73c1c28b60bcd1c0b94860e20a7bd"),
     "challenge": ("pulse-holdout-v4.json", "c1f45fe284ed839c82169ea73b834fbe4fb51a72d7786c084537d91bad109cf0"),
+    "replication": ("pulse-holdout-v5.json", "7ed1d7396f9b3cea76cde59b6917d2def2b377a2eaf7918c1c61f5b49f0b9f1d"),
 }
 
 

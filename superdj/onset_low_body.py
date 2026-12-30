@@ -22,10 +22,13 @@ def _integrals(x):
     return np.vstack((np.zeros((1, 3)), np.cumsum(squares, axis=0)))
 
 
-def _search(x, guide, half, rate, shift):
+def _search(x, guide, half, rate, shift, *, contrast=False):
     margin = round(.038*rate)
     piece = x[guide-half-margin:guide+half+margin+1].astype(float)
-    smooth, before, after, tail = [round(rate*d) for d in (.001, .012, .005, .009)]
+    # For a second body, favour changes in direction over absolute energy.
+    # The original seed and its veto remain unchanged in the primary pass.
+    widths = (.0015, .014, .007) if contrast else (.001, .012, .005)
+    smooth, before, after = [round(rate*d) for d in widths]
     sums = np.vstack((np.zeros((1, 2)), np.cumsum(piece, axis=0)))
     low = _integrals((sums[smooth:]-sums[:-smooth])/smooth)
     whole = _integrals(piece)
@@ -34,7 +37,7 @@ def _search(x, guide, half, rate, shift):
     # No smoothing window crosses from the background into the foreground.
     l, r, b = ((low[t-smooth+1]-low[t-before])/(before-smooth+1)).T
     u, v, c = ((low[t+after-smooth+1]-low[t])/(after-smooth+1)).T
-    eps = (l+r)*.003+1.e-10
+    eps = (l+r)*(.0002 if contrast else .003)+1.e-10
     l += eps
     r += eps
     det = l*r-b*b
@@ -49,14 +52,19 @@ def _search(x, guide, half, rate, shift):
     start = power(u, v, c)
     full = power(*((whole[t+after]-whole[t])/after).T)
     share = start/full
-    body = power(*((low[t+tail-smooth+1]-low[t])/(tail-smooth+1)).T)
-    score = np.log(np.clip(gain, 1., 1.e4))*np.minimum(1., share)**1.5*(start*body)**.25
-    peaks = find_peaks(score, distance=round(.006*rate/hop))[0]
+    if contrast:
+        score = gain*np.minimum(1., share)**1.5
+    else:
+        tail = round(rate*.009)
+        body = power(*((low[t+tail-smooth+1]-low[t])/(tail-smooth+1)).T)
+        score = np.log(np.clip(gain, 1., 1.e4))*np.minimum(1., share)**1.5*(start*body)**.25
+    separation = .010 if contrast else .006
+    peaks = find_peaks(score, distance=round(separation*rate/hop))[0]
     if not len(peaks):
         return
     order = peaks[np.argsort(-score[peaks])]
     k = order[0]
-    if gain[k] < 4 or share[k] < .70:
+    if gain[k] < (8 if contrast else 4) or share[k] < .70:
         return
     return dict(seed=int(t[k]+guide-half-margin), axis=float(angle[k]),
                 score=float(score[k]), rival=float(score[order[1]]) if len(order) > 1 else 0.,

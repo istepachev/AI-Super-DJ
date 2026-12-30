@@ -5,6 +5,7 @@ import pytest
 from superdj import onset_bass_profile as bass
 from superdj import onset_low_body as body
 from superdj import onset_projection as projected
+from superdj import onset_companion as extra
 
 
 def low_oscillator(rate, offset=0, start=170., final=62., bend=99., attack=.00074,
@@ -195,3 +196,30 @@ def test_one_bad_projected_fit_is_enough_to_abstain(monkeypatch, mode):
 
     monkeypatch.setattr(projected, "_causal_view", corrupt)
     assert projected.predicted_contact(x, g, w, None, 48000) is None
+
+
+@pytest.mark.parametrize("rate", [32000, 44100, 48000, 96000])
+def test_second_bass_search_never_votes_against_the_established_edge(rate):
+    x, g, w = low_oscillator(rate, offset=60)
+    hit = extra.candidate(x, g, w, g-600, rate)
+    assert hit["advisory_only"] and not hit["playback_changed"]
+    assert hit["method"] == "oriented_body"
+    assert len(hit["trials"]) == 30 and len(hit["competing"]) == 6
+    assert max(abs(t-g-60) for t in hit["trials"]) <= 3
+    assert extra.candidate(x, g, w, g+60, rate) is None
+    assert extra.candidate(np.zeros_like(x), g, w, None, rate) is None
+
+
+def test_competing_body_is_never_silently_removed(monkeypatch):
+    x, g, w = low_oscillator(48000, offset=-23)
+    seen = []
+
+    def competing(pcm, guide, half, frame, at, params, rate):
+        seen.append((guide, frame))
+        return len(seen) % 2 == 0
+
+    monkeypatch.setattr(body, "repeated_body", competing)
+    hit = extra.candidate(x, g, w, g+444, 48000)
+    assert hit["competing"] == [False, True]*3
+    assert [v[0]-g for v in seen] == [0, 0, -24, -24, 24, 24]
+    assert hit["advisory_only"] and not hit["playback_changed"]
