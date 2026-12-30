@@ -51,3 +51,22 @@ def test_disagreement_or_missing_context_never_replaces_a_mark(last, monkeypatch
 def test_displaced_estimate_must_still_belong_to_the_original_slot(monkeypatch):
     monkeypatch.setattr(ins, "_observe", lambda *args: [_point(9000)])
     assert ins.recheck_contact(None, 6100, 5800, None, 48000) is None
+
+
+def test_empty_position_requires_full_scan_instead_of_switching_between_methods(monkeypatch):
+    for name in ("spatial_sweep", "corner_contact", "noise_start", "noise_edge"):
+        monkeypatch.setattr(ins, name, lambda *args, **kw: None)
+
+    def local(x, g, *args):
+        return None if g < 6000 else _point(5930, "bass_step")
+
+    monkeypatch.setattr(ins, "bass_step", local)
+    monkeypatch.setattr(ins, "isolated_step", lambda *args: _point(5930, "isolated_step"))
+    mark = ins.recheck_contact(None, 6000, 5000, None, 48000)
+    assert mark["method"] == "isolated_step" and mark["frame"] == 5930
+    assert len(mark["trials"]) == 10
+    assert mark["local"]["method"] == "bass_step"
+    monkeypatch.setattr(ins, "bass_step", lambda *args: _point(5945, "bass_step"))
+    assert ins.recheck_contact(None, 6000, 5000, None, 48000) is None
+    monkeypatch.setattr(ins, "isolated_step", lambda *args: None)
+    assert ins.recheck_contact(None, 6000, 5000, None, 48000) is None

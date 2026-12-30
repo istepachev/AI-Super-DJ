@@ -16,10 +16,18 @@ def _observe(source, guide, width, prior, rate):
     observations = [v for v in (tonal, burst, sweep) if v is not None]
     if not observations:
         proposal = noise_edge(source, guide, width, prior, rate)
-        if proposal is None:
-            proposal = bass_step(source, guide, width, prior, rate)
         if proposal is None and prior is None:
+            # Empty cells must pass the complete scan at every guide shift.
+            # A local edge can veto a different timing but never stand in for
+            # that full search. Keep all the local evidence if it agrees.
             proposal = isolated_step(source, guide, width, rate)
+            if proposal is not None:
+                local = bass_step(source, guide, width, None, rate)
+                if local is not None:
+                    proposal = dict(proposal, local=local,
+                                    trials=proposal["trials"]+local["trials"])
+        elif proposal is None:
+            proposal = bass_step(source, guide, width, prior, rate)
         if proposal is not None:
             observations.append(proposal)
     return observations
