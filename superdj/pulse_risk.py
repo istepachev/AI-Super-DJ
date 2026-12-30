@@ -124,6 +124,9 @@ def inspection_order(source, mapping, bass):
     take = (len(rank)+3)//4
     def first(x, k):
         return (np.argsort(-x, kind="stable")[:k]+1).tolist()
+    from .attack_priority import inspection_stages
+    full = inspection_stages(features, first(rank, len(rank)))
     return dict(model="attack-priority-v1", source_only=True, advisory_only=True,
+                complete_inspection=full,
                 output_measured=False, total_beats=len(rank), inspect_first=first(rank, take),
                 loss=first(loss, min(3, take)), timing=first(timing, min(3, take)))

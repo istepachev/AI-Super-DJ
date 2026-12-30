@@ -66,6 +66,12 @@ def observe_deck(source_path, rendered_path, report, rate):
                                 measured_per_division=[sum(v[0]%4==k for v in verified)
                                                        for k in range(4)],
                                 scope="deck before handoff, not mix approval")
+            if "exact_phase" in part:
+                from .attack_displacement import deck_residuals
+                result[role]["transport"] = deck_residuals(part, verified, rate)
+            if "audition" in part.get("advisory", {}):
+                from .attack_programme import readback
+                result[role]["audition"] = readback(source, rendered, part, rate, _observe)
     return result
 
 
@@ -160,6 +166,12 @@ def pair_forecast(outgoing, incoming, rate, *, project_incoming=False, project_o
                     max_gap_us=max((us(abs(gap[i])) for i in found), default=None))
     beats = n//4
     bounds = [4*(k*beats//3) for k in range(4)]
+    if not project_incoming:
+        a_transport = outgoing["rendered_subdivisions"]["tail"].get("transport")
+        b_transport = incoming["rendered_subdivisions"]["head"].get("transport")
+        if a_transport and b_transport:
+            from .attack_displacement import paired_residuals
+            scope["transport"] = paired_residuals(a_transport, b_transport, rate)
     return dict(scope, **summary(0, n),
                 by_division=[summary(i, n, i) for i in range(4)],
                 by_third=[dict(summary(i, j), first_slot=i, end_exclusive=j)

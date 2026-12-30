@@ -54,8 +54,8 @@ def _views(signal, rate):
             np.diff(signal, n=4, axis=0))
 
 
-def _delay(reference, observed, centre, rate):
-    pre, rad, sep = (round(rate*d) for d in (.0007, .017, .00045))
+def _delay(reference, observed, centre, rate, *, extended=False):
+    pre, rad, sep = (round(rate*d) for d in (.0007, .025 if extended else .017, .00045))
     rows = []
     for left, right in zip(reference, observed, strict=True):
         probes = []
@@ -115,7 +115,7 @@ def _full_band(row):
     return all(good and score >= .70 and margin >= .12 for _, score, margin, good in row)
 
 
-def _independent_bands(x, mix, opposite, residues, result, centre, rate):
+def _independent_bands(x, mix, opposite, residues, result, centre, rate, *, extended=False):
     """Test a faded deck whose remaining frequencies vary with the EQ.
 
     Keep the same energy floor in every band. Require all three window
@@ -125,7 +125,7 @@ def _independent_bands(x, mix, opposite, residues, result, centre, rate):
     refs = _filtered(x, rate)
 
     def probes(z):
-        return _delay(refs, _filtered(z, rate), centre, rate)
+        return _delay(refs, _filtered(z, rate), centre, rate, extended=extended)
 
     raw, rival = probes(mix), probes(opposite)
     bands = [probes(v) for v in residues]
@@ -144,7 +144,7 @@ def _independent_bands(x, mix, opposite, residues, result, centre, rate):
         return result
     return dict(result, status="masked_bands", range=span, qualifying_bands=good)
 
-def measure(source, master, other, frame, centre, rate):
+def measure(source, master, other, frame, centre, rate, *, extended=False):
     """Compare two direct views or two independent spectral views per residual.
 
     The return range is relative to centre, signed positive for late audio.
@@ -162,12 +162,12 @@ def measure(source, master, other, frame, centre, rate):
     if x is None or mix is None or opposite is None:
         return result
     ref = _views(x, rate)
-    direct = _delay(ref, _views(mix, rate), n, rate)
-    rival = _delay(ref, _views(opposite, rate), n, rate)
+    direct = _delay(ref, _views(mix, rate), n, rate, extended=extended)
+    rival = _delay(ref, _views(opposite, rate), n, rate, extended=extended)
     fits, residues = [], []
     for coeff, residual in _fit(mix, opposite, rate):
         residues.append(residual)
-        fits.append(dict(gain=coeff, probes=_delay(ref, _views(residual, rate), n, rate)))
+        fits.append(dict(gain=coeff, probes=_delay(ref, _views(residual, rate), n, rate, extended=extended)))
     result.update(direct=direct, rival=rival, models=fits)
     if any(len(_votes(v)) >= 2 for v in rival):
         return dict(result, status="indistinguishable")
@@ -179,7 +179,7 @@ def measure(source, master, other, frame, centre, rate):
     if not direct_hit and not masked_hit:
         missing = dict(result, status="insufficient")
         if rate >= 32000 and len(fits) == 2:
-            return _independent_bands(x, mix, opposite, residues, missing, n, rate)
+            return _independent_bands(x, mix, opposite, residues, missing, n, rate, extended=extended)
         return missing
     return dict(result, status="direct" if direct_hit else "masked", range=votes)
 

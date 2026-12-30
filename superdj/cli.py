@@ -184,6 +184,8 @@ def render(args, records=None, planned=None, prepared_data=None):
     compression = {'replay_pcm': True, 'compressed_pcm': True} if rolling_storage else {}
     from .minimum_timeline import native_records, native_plan, native_prepared
     records, planned = native_records(records), native_plan(planned)
+    if getattr(args, 'review_attacks', False):
+        records = [dict(t, review_attacks=True) for t in records]
     validate_transition_policy(planned, allow_hard_cut=args.allow_hard_cut,
                                allow_unverified=args.allow_unverified,
                                tempo_conflict_policy=args.tempo_conflict_policy)
@@ -699,6 +701,8 @@ def _rendering(parser):
     parser.add_argument("--no-mp3", action="store_true")
     parser.add_argument("--rolling-storage", action="store_true",
                         help="Use two live decks and verified rolling premix for FLAC-only rendering")
+    parser.add_argument("--review-attacks", action="store_true",
+                        help="Audit attacks on each subdivision before and after stretching without moving cues")
     parser.add_argument("--retain-native-attacks", action="store_true",
                         help="Allow verified original attack and bass samples when stretching loses their identity")
     parser.add_argument("--overwrite", action="store_true")
@@ -732,6 +736,8 @@ def _main(argv=None):
     mp.add_argument("--cache", help="Opt in to a persistent content cache outside the repository")
     mp.add_argument("--no-cache", action="store_true", help="Use temporary scratch only; remove it after the run")
     mp.add_argument("--rolling-storage", action="store_true", help="Render one pair of decks at a time")
+    mp.add_argument("--review-attacks", action="store_true",
+                    help="Audit attacks on each subdivision before and after stretching without moving cues")
     mp.add_argument("--retain-native-attacks", action="store_true", help="Allow verified native attack preservation")
     mp.add_argument('--cache-max-gib', type=float, help='Maximum persistent cache size; default 50 GiB, no unlimited mode')
     mp.add_argument('--scratch-root', help='Temporary working folder, preferably outside cloud sync')

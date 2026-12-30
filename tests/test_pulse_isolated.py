@@ -92,3 +92,46 @@ def test_isolated_fallback_only_and_no_rescue_by_noise(tmp_path):
     assert before_stretch(warp, {'head':64}, allow_native_attack_preservation=False) == {}
     warp['source_kick_alignment'] = {'head':{'events':[dict(beat=i) for i in range(1,25)]}}
     assert forecast(src, warp, rate)['source_events'] == 24
+
+
+@pytest.mark.parametrize('rate', [44100, 48000, 96000])
+@pytest.mark.parametrize('sign', [-1, 1])
+def test_preflight_sees_the_last_feasible_shared_pcm_sample(tmp_path, rate, sign):
+    from superdj.pulse_preflight import before_incoming
+    from superdj.transition_quality import TransitionFailure
+
+    # Eight real measured output peaks. The last permissible incoming frame is
+    # one full tolerance away from both the old deck and the mapped source.
+    n = (rate * 3) // 1000
+    beats = range(1, 9)
+    ref, warp = impulses(tmp_path, rate, 'source', {i: sign*2*n for i in beats})
+    out, _ = impulses(tmp_path, rate, 'stretched', {i: sign*n for i in beats})
+    proposed = forecast(ref, warp, rate)
+    audit = transient_drift(ref, out, warp, rate)
+    incoming = dict(id='b', warp=dict(post_render_transient_audit=dict(final=audit)))
+    edge = {'from':'a', 'to':'b', 'beats':16, 'tempo_technique':'shared_phase_sync'}
+    assert proposed['projection']['rate'] == rate
+    assert [r[0] for r in proposed['projection']['points']] == list(beats)
+    assert len(audit['measured']) == 8
+
+    def outgoing(offset):
+        pcm, mapping = impulses(tmp_path, rate, 'tail'+str(offset), {i:offset for i in beats})
+        mapping['input_output_beat_mapping']['tail'] = mapping['input_output_beat_mapping'].pop('head')
+        mapping['input_output_beat_mapping']['head'] = []
+        measured = transient_drift(pcm, pcm, mapping, rate)
+        return dict(id='a', warp=dict(post_render_transient_audit=dict(final=measured)))
+
+    aligned = outgoing(0)
+    before_incoming(aligned, edge, proposed)
+    validate_overlap_attacks([aligned, incoming], [deepcopy(edge)])
+    # The outgoing deck moves a single sample in the opposite direction.
+    # This leaves no remaining output sample for either verification route.
+    early = outgoing(-sign)
+    with pytest.raises(TransitionFailure) as failure:
+        before_incoming(early, edge, proposed)
+    report = failure.value.evidence
+    assert report['incoming_stretch_not_started'] and not report['output_measured']
+    assert report['dense']['excluded'] == list(beats)
+    assert report['sparse']['excluded'] == list(beats)
+    with pytest.raises(ValueError):
+        validate_overlap_attacks([early, incoming], [deepcopy(edge)])

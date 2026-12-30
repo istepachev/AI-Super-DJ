@@ -460,6 +460,8 @@ def _engine_identity():
                                  'zhilin_late.py','integrity.py','attack_preflight.py','attack_priority.py',
                                  'programme_balance.py',
                                  'difficult_mix.py','source_observability.py','rolling_stems.py',
+                                 *(p.name for p in root.glob('attack_*.py')),
+                                 *(p.name for p in root.glob('onset_*.py')),
                                  *(p.name for p in root.glob('pulse*.py')),
                                  *(p.name for p in root.glob('review*.py')))})
 

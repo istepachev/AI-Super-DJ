@@ -396,6 +396,9 @@ def review(spec, *, devices=(), separate=None, _patches=None, _bass=None):
                            source_pcm_sha256=_digest(x), drums_pcm_sha256=_digest(y),
                            seconds=dict(decode=t1-t0,layer=t2-layer_start,detection=t3-t2,
                                         phase_probe=t4-t3,clock_review=time.perf_counter()-t4)))
+        if inspect_attacks and probe and len(windows) == 5 and len(passes) == 1:
+            from superdj.onset_windows import layer_checks
+            clock_detail["attack_support"] = layer_checks(x, y, passes[0], rate)
         if len(passes) == len(windows) and len(passes) >= 5:
             from superdj.pulse_peer import inspect_recurrences
             corroborated_repeats = inspect_recurrences(
@@ -509,7 +512,8 @@ def review(spec, *, devices=(), separate=None, _patches=None, _bass=None):
 def _recheck_source(reports, path):
     import soundfile as sf
     from superdj.history import content_hash
-    from superdj.pulse_consistency import compare_windows
+    from superdj.onset_windows import cross_check
+    from superdj.attack_consistency import measure
     from superdj.pulse_consensus import _integer
     from superdj.pulse_recheck import remeasure, probe_radius
 
@@ -554,7 +558,16 @@ def _recheck_source(reports, path):
             x = f.read(min(f.frames, guide+reach)-start, dtype="float32", always_2d=True)
             return remeasure(x, guide, rate, origin=start)
 
-        comparison = compare_windows(reports, recheck=probe)
+        def translated(guide):
+            pad = reach + round(.017*rate)
+            lo, hi = max(0, guide-pad), min(f.frames, guide+pad)
+            f.seek(lo)
+            samples = f.read(hi-lo, dtype="float32", always_2d=True)
+            if len(samples) != hi-lo:
+                raise ValueError("Truncated stereo excerpt")
+            return measure(samples, guide, rate, origin=lo)
+
+        comparison = cross_check(reports, recheck=probe, probe=translated)
     if content_hash(path) != source_hash:
         raise ValueError("Recording changed during comparison")
     return comparison
@@ -630,8 +643,14 @@ def review_request(spec, *, devices=()):
             if compare:
                 params["compare_meter"] = left["beats_per_bar"]
             detail["bass_preview"] = bass_preview(*energy, left["rate"], target, **params)
+        from superdj.attack_competition import inspection_priority
+        competition = compare_excerpts(*patches)
+        queue = inspection_priority(
+            [outgoing["coverage"], incoming["coverage"]], competition,
+            competition["paired_bass"]["stress"],
+            bass_gap=bool(detail.get("bass_preview", {}).get("check")))
         return dict(schema="native-coverage-pair-v1", advisory_only=True, **detail,
-                    competition=compare_excerpts(*patches),
+                    competition=competition, inspection_priority=queue,
                     outgoing=outgoing, incoming=incoming,
                     metrics=dict(tail=outgoing["metrics"], head=incoming["metrics"]))
     if search:
@@ -650,6 +669,9 @@ def review_request(spec, *, devices=()):
     outgoing = measure(dict(left, target_quarter_frames=target, **details))
     incoming = measure(dict(right, target_quarter_frames=target, **details))
     pair = screen_pair(outgoing, incoming, target, **details)
+    if "control_preview" in outgoing and "control_preview" in incoming:
+        from superdj.onset_pair import inspect_pair
+        pair["control_timing"] = inspect_pair(outgoing, incoming, target, **details)
     metrics = {k:pair[k] for k in ("paired", "slots", "max_gap_us", "above_250us", "check_slots")}
     return dict(schema="native-pair-review-v1", outgoing=outgoing, incoming=incoming,
                 metrics=metrics, forecast=pair, advisory_only=True)

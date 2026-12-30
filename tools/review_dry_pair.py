@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 
 from superdj import onset_dry as dry
+from superdj import onset_horizon as horizon
 from superdj import onset_route as route
 from superdj.resource_limits import limit_scope
 from tools.review_deck_transport import pcm_id, read_lossless
@@ -62,17 +63,30 @@ def assemble(plan, records):
     return result
 
 
-def review(plan, inputs, *, detail=False):
+def review(plan, inputs, *, detail=False, check_edges=False):
     """Load one side at a time. Do not retain source or deck PCM."""
     rows = unpack(plan)
     if set(inputs) != {"a", "b"}:
         raise ValueError("Missing input pair")
-    records = {}
+    records, edges = {}, {}
     for key in "ab":
         source, deck, rate = read_lossless(*inputs[key], plan["rate"])
         records[key] = read_side(source, deck, plan[key], rows[key], rate)
+        if check_edges:
+            edges[key] = []
+            for row, item in zip(rows[key], records[key], strict=True):
+                if item is None or not horizon.boundary("isolated", item, rate):
+                    continue
+                proof = horizon.standalone(source, deck, row["source"], row["target"], rate)
+                span = horizon.observation("isolated", item, proof, rate)
+                offsets = route.residual(dry.checks.shifted_target(
+                    row, row["slot"] in plan[key]["pins"]), span)
+                edges[key].append(dict(slot=row["slot"], span=span, evidence=proof,
+                                       verdict=dry._disposition(offsets, rate, 1)))
         del source, deck
     result = assemble(plan, records)
+    if check_edges:
+        result["supplementary"] = edges
     if detail:
         result["measurements"] = records
     return result
@@ -84,10 +98,11 @@ def run(argv=None):
     cli.add_argument("--detail", action="store_true")
     for key in "ab":
         cli.add_argument("--"+key, nargs=2, metavar=("SOURCE", "DECK"), type=Path, required=True)
+    cli.add_argument("--check-edges", action="store_true")
     args = cli.parse_args(argv)
     plan = json.loads(args.plan.read_text("utf-8-sig"))
     with limit_scope(native=True):
-        report = review(plan, dict(a=args.a, b=args.b), detail=args.detail)
+        report = review(plan, dict(a=args.a, b=args.b), detail=args.detail, check_edges=args.check_edges)
     print(json.dumps(report, allow_nan=False, indent=2))
     return 0
 

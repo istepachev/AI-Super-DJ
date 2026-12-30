@@ -117,7 +117,8 @@ def test_order_only_style_propagates_and_explicit_override_keeps_order(tmp_path,
 
 
 @pytest.mark.parametrize('long_play',[False,True])
-def test_make_dispatch_carries_resolved_defaults_and_keep_order(tmp_path,monkeypatch,long_play):
+@pytest.mark.parametrize("review", [False, True])
+def test_make_dispatch_carries_resolved_defaults_and_keep_order(tmp_path,monkeypatch,long_play,review):
     import superdj.make as make_module
     import superdj.cli
     files=[]
@@ -132,7 +133,7 @@ def test_make_dispatch_carries_resolved_defaults_and_keep_order(tmp_path,monkeyp
     calls=[]
     monkeypatch.setattr(superdj.cli,'main',lambda argv:calls.append(argv))
     make_module.make(Namespace(inputs=files,style=None,keep_order=True,name='default-flow',
-        output=str(tmp_path/'out'),work=str(tmp_path/'work'),long_play=long_play,
+        output=str(tmp_path/'out'),work=str(tmp_path/'work'),long_play=long_play,review_attacks=review,
         track_play_seconds=420 if long_play else None))
     argv=calls[0]
     assert argv[argv.index('--style')+1]=='zhilin'
@@ -140,6 +141,7 @@ def test_make_dispatch_carries_resolved_defaults_and_keep_order(tmp_path,monkeyp
     assert argv[argv.index('--energy-arc')+1]=='build'
     assert argv[argv.index('--mode')+1]=='fixed'
     assert ('--long-play' in argv)==long_play
+    assert argv.count('--review-attacks') == int(review)
     if long_play:assert argv[argv.index('--track-play-seconds')+1]=='420'
     playlist=json.loads((tmp_path/'work/playlist.json').read_text(encoding='utf-8'))
     assert [r['path'] for r in playlist['tracks']]==files
@@ -250,3 +252,32 @@ def test_single_file_still_uses_mastering_branch_not_set_ordering(tmp_path,monke
         output=str(tmp_path/'out'),work=str(tmp_path/'work')))
     assert calls==['prepare','master']
     assert report['source']['decoded_samples']==800
+
+
+@pytest.mark.parametrize("command", ["make", "run", "render"])
+def test_review_switch_on_each_entry_point(monkeypatch, command):
+    import argparse
+    from superdj import cli
+
+    argv = [command]
+    if command == "make":
+        argv += ["a.wav"]
+    else:
+        argv += ["--work", "work", "--output", "out", "--audamcp", "proc",
+                 "--bitwize", "master", "--rubberband", "stretch"]
+        argv += ["--playlist", "my_list"] if command == "run" else ["--records", "r", "--plan", "p"]
+
+    class Parsed(Exception):
+        pass
+    parse = argparse.ArgumentParser.parse_args
+    def capture(self, *args, **kwargs):
+        result = parse(self, *args, **kwargs)
+        raise Parsed(result)
+
+    monkeypatch.setattr(argparse.ArgumentParser, "parse_args", capture)
+    for flags in ([], ["--review-attacks"]):
+        with pytest.raises(Parsed) as result:
+            cli._main(argv + flags)
+        args = result.value.args[0]
+        assert args.review_attacks == bool(flags)
+        assert not args.retain_native_attacks

@@ -123,17 +123,21 @@ def _side(own, eligible, other):
                 half=half, equal=equal)
 
 
-def _paired_bass(x, y, eligible):
+def _paired_bass(x, y, valid_x, valid_y):
+    from .attack_competition import bass_rows, bass_stress
+    eligible = valid_x & valid_y
     # The two half-level scenarios have different sums. Only the equal
     # level has a shared waveform in both directions.
-    ax, _, mix_x = _measure(x, y, minimum=.90)
-    ay, _, mix_y = _measure(y, x, minimum=.90)
+    ax, half_x, mix_x = _measure(x, y, minimum=.90)
+    ay, half_y, mix_y = _measure(y, x, minimum=.90)
     native = eligible & ax[1] & ay[1]
     measured = native & mix_x[1] & mix_y[1]
     tail, head = mix_x[0], mix_y[0]
     on_time = measured & (abs(tail) <= 24) & (abs(head) <= 24)
     split = on_time & (abs(head - tail) > 24)
     return dict(band_hz=[35, 180], minimum_correlation=.90,
+                stress=bass_stress(bass_rows(valid_x, (ax, half_x, mix_x)),
+                                   bass_rows(valid_y, (ay, half_y, mix_y))),
                 distinct=(np.flatnonzero(native)+1).tolist(),
                 matched=(np.flatnonzero(measured)+1).tolist(),
                 both_on_time=(np.flatnonzero(on_time)+1).tolist(),
@@ -159,5 +163,5 @@ def compare_excerpts(outgoing, incoming):
         bx, by = outgoing[2], incoming[2]
         if any(z.shape != x.shape or not np.isfinite(z).all() for z in (bx, by)):
             raise ValueError("Incompatible bass observations")
-        result["paired_bass"] = _paired_bass(bx, by, valid_x & valid_y)
+        result["paired_bass"] = _paired_bass(bx, by, valid_x, valid_y)
     return result

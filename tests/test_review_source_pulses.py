@@ -72,6 +72,14 @@ def test_consensus_input_is_one_source_with_different_crops(tmp_path):
     assert len(report["contexts"])==5
     assert report["points"][0]["frame"]==pos
     assert report["points"][0]["votes"]==5
+    assert "attack_support" not in report
+    checked = review(dict(spec, phase_probe=True, attack_review=True),
+                     separate=lambda y, dev: y*.7)
+    support = checked["attack_support"]
+    assert support["source_pcm_sha256"] == checked["contexts"][0]["source_pcm_sha256"]
+    assert support["drums_pcm_sha256"] == checked["contexts"][0]["drums_pcm_sha256"]
+    assert support["items"][0] == [0, "primary", pos, None]
+    assert checked["points"] == report["points"]
     assert report["metrics"]["observed_per_subdivision"]==[1,0,0,0]
 
 
@@ -131,3 +139,31 @@ def test_relative_timing_does_not_promote_a_missing_beat(tmp_path):
     cell = next(m for m in relative["cells"] if m["slot"] == 8)
     assert cell["relative_frame"] == repeated and cell["status"] == "relative"
     assert 3 in report["metrics"]["missing_quarters"]
+
+
+
+def test_forecast_runs_both_actual_analyses_before_inspecting_control_changes(tmp_path, monkeypatch):
+    from tools import review_local_separator
+    from tools.review_source_pulses import review_request
+
+    rate = 48000
+    rng = np.random.default_rng(411)
+    args = dict(target_quarter_frames=[170, 24170])
+    for key, role, meter, offset in (("outgoing", "tail", 3, 92), ("incoming", "head", 4, -71)):
+        samples = np.zeros((9*rate, 2), dtype="f")
+        for slot in (0, 1, 3):
+            start = 4*rate+slot*6000+offset
+            samples[start:start+1600] = rng.normal(0, .13, (1600, 2))
+        path = tmp_path / (key+".wav")
+        sf.write(path, samples, rate, subtype="FLOAT")
+        args[key] = dict(source=path, rate=rate, role=role, beats_per_bar=meter,
+                         quarter_frames=[4*rate, 4*rate+24000], source_sha256=content_hash(path),
+                         phase_probe=True, attack_review=True)
+    monkeypatch.setattr(review_local_separator, "isolate_for_review", lambda x, devices: x*.7)
+    result = review_request(args)
+    check = result["forecast"]["control_timing"]
+    assert check["probe_complete"] and check["advisory_only"]
+    assert not check["guarded"]["playback_changed"]
+    assert check["observations"]["b_minus_a"]["phases"][2] is None
+    assert check["slots"] == result["metrics"]["slots"] == 4
+    assert result["outgoing"]["beats_per_bar"] == 3 and result["incoming"]["beats_per_bar"] == 4

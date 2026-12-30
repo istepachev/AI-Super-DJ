@@ -5,6 +5,7 @@ from pathlib import Path
 
 import numpy as np
 
+from superdj import onset_horizon as horizon
 from superdj import onset_review as checks
 from superdj import onset_route as route
 from superdj.resource_limits import limit_scope
@@ -38,7 +39,7 @@ def unpack(plan):
     return manifest, positions, set(pins)
 
 
-def review(source, deck, other, master, plan, *, detail=False):
+def review(source, deck, other, master, plan, *, detail=False, check_edges=False):
     manifest, rows, pins = unpack(plan)
     rate = manifest["rate"]
     for i, (signal, key) in enumerate(zip((source, deck, other, master),
@@ -57,6 +58,13 @@ def review(source, deck, other, master, plan, *, detail=False):
             proof = route.follow(source, deck, other, master, row, rate)
             record = checks.compact(proof, rate)
         item = checks.describe(row, record, rate, row["slot"] in pins)
+        if check_edges and record and any(horizon.boundary(k, r0, rate)
+                                         for k, r0 in zip(("isolated", "master"), record[:2])):
+            a, b = row["source"], row["target"]
+            second = dict(isolated=horizon.standalone(source, deck, a, b, rate),
+                          master=horizon.master(source, master, other, a, b, rate))
+            note = horizon.supplement(row, record, second, rate, pin=row["slot"] in pins)
+            item["supplementary"] = dict(note, evidence=second)
         item["proof"] = proof if detail else record
         results.append(item)
     requires = [r["slot"] for r in results if r["verdict"] != "within_250us"]
@@ -69,12 +77,13 @@ def run(argv=None):
     for name in ("source", "deck", "other", "master", "clock"):
         parser.add_argument("--"+name, type=Path, required=True)
     parser.add_argument("--detail", action="store_true", help="include all correlation probes")
+    parser.add_argument("--check-edges", action="store_true")
     args = parser.parse_args(argv)
     plan = json.loads(args.clock.read_text("utf-8-sig"))
     manifest, _, _ = unpack(plan)
     with limit_scope(native=True):
         signals = read_interval((args.source, args.deck, args.other, args.master), manifest)
-        result = review(*signals, plan, detail=args.detail)
+        result = review(*signals, plan, detail=args.detail, check_edges=args.check_edges)
     print(json.dumps(result, sort_keys=True, allow_nan=False))
     return int(bool(result["review"]))
 

@@ -2,6 +2,7 @@
 
 import numpy as np
 
+from .attack_continuity import discontinuity
 from .pulse_texture import _VIEWS, _agreement, _patch, _whiten
 from .review_families import _mapmany
 
@@ -100,11 +101,36 @@ def _confirm(source, at, views, anchor, rate):
     return results
 
 
+def _longer_match(base, template, anchor, lag, rate):
+    """Keep the original search width. Require two stronger decay fits.
+
+    A louder rival may suppress an otherwise clear short match. A weak
+    short match is never sufficient. Both longer kernels must win the
+    entire search on their own, at the same sample as the short one.
+    """
+    half, reach = round(.100*rate), round(.067*rate)
+    left = -round(.003*rate)
+    evidence = []
+    for seconds in (.016, .020):
+        right = round(seconds*rate)
+        kernel = template[anchor+left:anchor+right]
+        if len(kernel) != right-left or np.sum(kernel*kernel) <= 1.e-12:
+            return []
+        search = base[None, half+left-reach:half+right+reach, None]
+        shift, peak, margin, z = _mapmany(search, kernel[:, None], reach, rate)[0]
+        if int(shift) != lag or peak < .32 or margin < .06 or z < 5:
+            return []
+        evidence.append(dict(lag=lag, end=right, peak=float(peak), margin=float(margin),
+                             significance=float(z)))
+    return evidence
+
+
 def _discover(source, ticks, rate, models):
     """Propose at most one placement per slot and model from a wide search."""
     radius, reach = round(.100*rate), round(.067*rate)
     left, right = -round(.003*rate), round(.012*rate)
     groups = {}
+    extended = {}
     for component in _VIEWS:
         base = _patch(source, ticks, radius, component)
         for whiten, data in enumerate((base, _whiten(base, rate))):
@@ -119,6 +145,12 @@ def _discover(source, ticks, rate, models):
                 ok = (peaks[:, 1] >= .26) & (peaks[:, 2] >= .04) & (peaks[:, 3] >= 5)
                 for i in np.flatnonzero(ok):
                     groups.setdefault((j, int(i)), []).append(peaks[i])
+                    lag, score, gap, _ = peaks[i]
+                    if score >= .32 and gap < .06:
+                        proof = _longer_match(data[i], ref, anchor, int(lag), rate)
+                        if proof:
+                            extended[j, int(i), int(lag)] = dict(
+                                component=component, whitened=bool(whiten), checks=proof)
     for (model, i), peaks in groups.items():
         # A conflicting peak in another projection may be a different
         # instrument. Test every separated proposal independently on the
@@ -134,6 +166,10 @@ def _discover(source, ticks, rate, models):
             if strong and (max(strong)-min(strong))*1_000_000 <= 250*rate:
                 yield model, i, int(best[0]), dict(score=float(best[1]),
                     margin=float(best[2]), intervals=strong)
+            elif not strong and (model, i, int(best[0])) in extended:
+                extra = extended[model, i, int(best[0])]
+                yield model, i, int(best[0]), dict(score=float(best[1]),
+                    margin=float(best[2]), intervals=[int(best[0])], extended=extra)
 
 
 def _local_checks(source, points, views, anchors, rate):
@@ -204,6 +240,8 @@ def find_repeats(source, ticks, rate, models):
                 # A cut creates two clicks. Require energy inside the centre.
                 pulse = source[at-inside:at+inside+1].astype(float)
                 if np.mean(np.diff(pulse, axis=0)**2) < 1.e-10:
+                    continue
+                if discontinuity(source, at, rate):
                     continue
                 results.setdefault(i, []).append(dict(model=model, offset=estimate,
                     bounds=[min(lags), max(lags)], checks=checks, direction=tail, wide=wide))

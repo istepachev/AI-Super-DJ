@@ -172,6 +172,18 @@ def test_cli_rechecks_file_and_each_decoded_context(monkeypatch):
     assert result["metrics"]["reference_inspect"] == 1
     assert result["cells"][0]["inspection_reference"]["frame"] == 72010
     assert result["metrics"]["reference_unconfirmed"] == 11
+    assert "displacement_review" not in result
+    from superdj.onset_windows import layer_checks
+    c = inputs[0]["contexts"][0]
+    x = data[c["start"]:c["stop"]]
+    y = .76*x + np.random.default_rng(16).normal(0, .0001, x.shape).astype("f")
+    c["drums_pcm_sha256"] = _digest(y)
+    inputs[0]["attack_support"] = layer_checks(x, y, c, 48000)
+    reviewed = review_request(spec)
+    assert reviewed["displacement_review"]["total"] == 12
+    assert reviewed["metrics"] == result["metrics"]
+    assert reviewed["cells"][0]["attack_consistency"]["frame"] == 72010
+    assert reviewed["cells"][0]["attack_consistency"]["n"] == 25
     inputs[1]["contexts"][-1]["source_pcm_sha256"] = "0"*64
     with pytest.raises(ValueError, match="different stereo excerpt"):
         review_request(spec)

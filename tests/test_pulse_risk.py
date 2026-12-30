@@ -33,6 +33,13 @@ def test_order_bounded_unique_and_does_not_consult_rendered_audio(beats):
     assert len(set(selected)) == len(selected) == (beats+2)//4
     assert all(1 <= i < beats for i in selected)
     assert beats//2 in selected
+    complete = result["complete_inspection"]
+    stages = complete["stages"]
+    assert complete["advisory_only"] and not complete["output_measured"]
+    assert complete["all_beats_required"] and stages["first"] == selected
+    assert complete["order"] == [i for stage in stages.values() for i in stage]
+    assert sorted(complete["order"]) == list(range(1, beats))
+    assert not set(stages["remaining"]) & set(selected)
     assert json.loads(json.dumps(result, allow_nan=False)) == result
     src["post_render_transient_audit"] = {"final": {"measured": [{"beat": 1}]}}
     for j, event in enumerate(src["events"]):

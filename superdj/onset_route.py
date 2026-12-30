@@ -52,21 +52,21 @@ def clock(cells, source, output):
     return records
 
 
-def _probe(views, signal, centre, n, rate):
+def _probe(views, signal, centre, n, rate, *, extended=False):
     if not 0 <= centre < len(signal):
         return "edge", None, {}
     clip = rb._extract(signal, centre, n)
     if clip is None or views is None:
         return "edge", None, {}
-    direct = rb._delay(views[0], rb._views(clip, rate), n, rate)
+    direct = rb._delay(views[0], rb._views(clip, rate), n, rate, extended=extended)
     proof = dict(direct=direct)
     combined = direct
     status = "direct" if rb._support(direct) else "insufficient"
-    if status == "insufficient":
-        filtered = rb._delay(views[1], rb._filtered(clip, rate), n, rate)
+    if extended or status == "insufficient":
+        filtered = rb._delay(views[1], rb._filtered(clip, rate), n, rate, extended=extended)
         proof["bands"] = filtered
         combined = direct+filtered
-        if sum(map(rb._full_band, filtered)) >= 2:
+        if status == "insufficient" and sum(map(rb._full_band, filtered)) >= 2:
             status = "independent_bands"
     span = rb._span(combined)
     if span is not None and (span[1]-span[0])*4000 > rate:
@@ -74,7 +74,7 @@ def _probe(views, signal, centre, n, rate):
     return status, None if status == "insufficient" else span, proof
 
 
-def isolated(source, deck, frame, target, rate):
+def isolated(source, deck, frame, target, rate, *, extended=False):
     """Read the isolated deck without fitting a fictitious opposing signal."""
     rate = _integer(rate)
     if not 32000 <= rate <= 192000:
@@ -88,7 +88,7 @@ def isolated(source, deck, frame, target, rate):
     observations, bounds = [], []
     for seconds in (0., -.010375, .010375, -.0005, .0005):
         d = round(rate*seconds)
-        status, span, proof = _probe(views, deck, target+d, n, rate)
+        status, span, proof = _probe(views, deck, target+d, n, rate, extended=extended)
         signed = None if span is None else [lag+d for lag in span]
         if signed is not None:
             bounds.extend(signed)

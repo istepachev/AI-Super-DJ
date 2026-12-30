@@ -193,6 +193,8 @@ def _make(args):
         argv.append('--rolling-storage')
     if getattr(args, 'retain_native_attacks', False):
         argv.append('--retain-native-attacks')
+    if getattr(args, 'review_attacks', False):
+        argv.append('--review-attacks')
     if runtime.get("beat_checkpoint"):
         argv += ["--checkpoint", runtime["beat_checkpoint"]]
     if runtime.get("beat_device"):

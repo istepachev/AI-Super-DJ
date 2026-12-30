@@ -58,8 +58,8 @@ def _fit(mixed, rival, rate):
                        mixed-estimate))
     return trials
 
-def _observe(source, master, other, frame, centre, rate):
-    base = rb.measure(source, master, other, frame, centre, rate)
+def _observe(source, master, other, frame, centre, rate, *, extended=False):
+    base = rb.measure(source, master, other, frame, centre, rate, extended=extended)
     if base["status"] != "insufficient" or rate < 32000:
         return base
     n = round(.097*rate)
@@ -71,8 +71,8 @@ def _observe(source, master, other, frame, centre, rate):
     wide, bands = rb._views(x, rate), rb._filtered(x, rate)
     original = base.get("bands")
     if original is None:
-        original = dict(direct=rb._delay(bands, rb._filtered(y, rate), n, rate),
-                        rival=rb._delay(bands, rb._filtered(z, rate), n, rate), models=[])
+        original = dict(direct=rb._delay(bands, rb._filtered(y, rate), n, rate, extended=extended),
+                        rival=rb._delay(bands, rb._filtered(z, rate), n, rate, extended=extended), models=[])
     if any(len(rb._votes(view)) >= 2 for view in original["rival"]):
         return dict(base, status="indistinguishable")
     votes = base["direct"]+original["direct"]
@@ -80,8 +80,8 @@ def _observe(source, master, other, frame, centre, rate):
     votes += [v for model in original["models"] for v in model]
     results = []
     for gains, residual in models:
-        raw = rb._delay(wide, rb._views(residual, rate), n, rate)
-        extra = rb._delay(bands, rb._filtered(residual, rate), n, rate)
+        raw = rb._delay(wide, rb._views(residual, rate), n, rate, extended=extended)
+        extra = rb._delay(bands, rb._filtered(residual, rate), n, rate, extended=extended)
         results.append(dict(gains=gains, wide=raw, bands=extra))
         votes.extend(raw+extra)
     report = dict(base, equalized=results)
@@ -107,13 +107,13 @@ def _negative_views(clip, rate):
         yield (.94-.50*t)*low+(.50+.23*t)*middle+(.08+.60*t)*high
 
 
-def recheck_sum(source, master, other, frame, centre, rate):
+def recheck_sum(source, master, other, frame, centre, rate, *, extended=False):
     """Require five signed reads and four absent-deck tests. Keep all probes."""
     observations, negatives, bounds = [], [], []
     for sec in (0., -.010375, .010375, -.0005, .0005):
         delta = round(rate*sec)
         pos = centre+delta
-        item = (_observe(source, master, other, frame, pos, rate)
+        item = (_observe(source, master, other, frame, pos, rate, extended=extended)
                 if delta == 0 or 0 <= pos < len(master) else dict(range=None, status="edge"))
         readings = item["range"]
         if readings is not None:
@@ -124,7 +124,7 @@ def recheck_sum(source, master, other, frame, centre, rate):
     clip = rb._extract(other, centre, n)
     if clip is not None:
         for missing in _negative_views(clip, rate):
-            test = _observe(source, missing, clip, frame, n, rate)
+            test = _observe(source, missing, clip, frame, n, rate, extended=extended)
             negatives.append([test["status"], test["range"]])
     accepted = (rate >= 32000 and len(bounds) == 10 and (max(bounds)-min(bounds))*4000 <= rate
                 and len(negatives) == 4 and all(span is None for _, span in negatives))

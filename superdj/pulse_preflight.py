@@ -143,25 +143,26 @@ def isolated_forecast(source, warp, role, beats, sample_rate):
     mapped source peak and its shared clock. A disjoint pair of intervals
     cannot contribute a usable observation, even with perfect stretching.
     """
-    from .integrity import _timing_limit_exceeded
+    from .attack_preflight import frame_range
     from .pulse_isolated import isolated_source_targets
 
-    available, disjoint = [], []
+    available, disjoint, points = [], [], []
     for i, point, frame, target in isolated_source_targets(source, warp, role, sample_rate):
         if target is None:
             continue
         expected = float(target / sample_rate)
         grid = float(point['output_seconds'])
-        # Allow for subtraction of two timestamps as in the final paired gate.
-        scale = 4 * max(1., abs(expected), abs(grid), warp['output_frames']/sample_rate)
-        if _timing_limit_exceeded(abs(expected-grid), .006, reference_seconds=scale):
+        # Even two intersecting continuous ranges can miss every integer frame.
+        if frame_range(target, grid, sample_rate, warp['output_frames']) is None:
             disjoint.append(dict(beat=i, source_frame=frame, mapped_seconds=expected,
                                  grid_seconds=grid, offset_seconds=expected-grid))
         else:
             available.append(dict(beat=i, offset_seconds=expected-grid))
+            points.append((i, float(target), grid))
     report = role_forecast(dict(events=available), beats)
     report.update(branch='isolated_peaks', isolated_count=len(available)+len(disjoint),
-                  disjoint_native_grid_targets=disjoint, output_measured=False)
+                  disjoint_native_grid_targets=disjoint, output_measured=False,
+                  projection=dict(rate=sample_rate, frames=warp['output_frames'], points=points))
     return report
 
 
@@ -231,6 +232,9 @@ def before_incoming(previous, transition, incoming, *, tolerance=.003):
     beats = transition['beats']
     first = {p['beat'] for p in points}
     possible = set(range(1,beats))-set(incoming['unknown_beats'])
+    if incoming.get('branch') == 'isolated_peaks':
+        from .attack_preflight import paired_capacity
+        paired_capacity(previous, transition, incoming, tolerance=tolerance)
     common = first & possible
     if len(common) >= paired_floor(beats):
         return

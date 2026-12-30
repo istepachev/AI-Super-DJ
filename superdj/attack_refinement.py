@@ -21,6 +21,7 @@ from .attack_ramp import slope_pair
 from .attack_secondary import secondary_review
 from .attack_sweep import bass_sweep
 from .attack_tonal import tonal_rise
+from .onset_inspection import inspect_remaining
 from .pulse_candidates import listen_first
 from .pulse_delay import aligned
 from .pulse_joint import _guard
@@ -407,4 +408,6 @@ def audition(source, guides, rows, rate, *, drums=None):
         evidence = _support(source, drums, t, rate)
         if evidence:
             cell.update(status="paired_review", source_rechecks=times, drum_check=evidence)
+    with local_fits():
+        inspect_remaining(source, g, cells, rate)
     return cells

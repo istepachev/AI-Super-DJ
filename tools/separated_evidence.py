@@ -8,6 +8,7 @@ requires fresh separation. No best-of-candidates scoring is available.
 from __future__ import annotations
 
 import argparse
+import gzip
 import hashlib
 import json
 from pathlib import Path
@@ -28,6 +29,8 @@ def build_id():
     files = [f"superdj/attack_{name}.py" for name in (
         "refinement", "arbitration", "secondary", "sweep", "tonal", "bass", "noise", "curvature",
         "ramp", "glide")]
+    files += [f"superdj/onset_{name}.py" for name in (
+        "burst", "inspection", "polarity", "timbre", "spatial", "sweep_model", "noise_edge", "step", "empty", "precursor")]
     files += [f"superdj/pulse_{name}.py" for name in (
         "candidates", "map", "delay", "joint", "native_edge", "spatial", "spectral")]
     files += ["superdj/audio.py", "superdj/review_events.py", "superdj/review_percussion.py",
@@ -131,6 +134,13 @@ def rescore(packed):
                 parts=[summarize(scenes, i) for i in range(4)])
 
 
+def read_json(path):
+    raw = path.read_bytes()
+    if path.suffix == ".gz":
+        raw = gzip.decompress(raw)
+    return json.loads(raw.decode("utf-8-sig"))
+
+
 def run(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("file", type=Path)
@@ -138,11 +148,11 @@ def run(argv=None):
     parser.add_argument("--compare", type=Path,
                         help="Require a byte-independent match with a saved panel")
     args = parser.parse_args(argv)
-    data = json.loads(args.file.read_text("utf-8-sig"))
+    data = read_json(args.file)
     if args.from_report:
         data = compact(data, args.from_report)
     result = rescore(data)
-    if args.compare and data != json.loads(args.compare.read_text("utf-8-sig")):
+    if args.compare and data != read_json(args.compare):
         raise ValueError("Different input, selector or signed measurement")
     print(json.dumps(data if args.from_report and not args.compare else result,
                      sort_keys=True, allow_nan=False, separators=(",", ":")))

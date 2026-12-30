@@ -156,10 +156,11 @@ def _repeats(f, stem, origin, ticks, measured, rate, meter):
     return out
 
 
-def _role(f, stem, origin, ticks, target, anchors, context, rate, meter):
+def _role(f, stem, origin, ticks, target, anchors, context, rate, meter, *, review_attacks=False):
     before,after = context
     pad = round(rate*.225)
     rows = []
+    chunks = []
     available = []
     partial = []
     unresolved_bass = []
@@ -179,6 +180,10 @@ def _role(f, stem, origin, ticks, target, anchors, context, rate, meter):
         if stem is not None and start+origin>=0 and end+origin<=stem.frames:
             y = _read(stem,start+origin,end+origin)
         available.append(y is not None)
+        if review_attacks:
+            from .attack_programme import review_chunk
+            chunks.append(review_chunk(x, y, part-start, rate, meter,
+                                       first_slot=j, start=start, stop=f.frames))
         observed, peers = _observations(x,y,part-start,rate,meter)
         if stem is not None and y is None:
             peers = _partial_pairs(x, stem, origin, start, end, part, rate, meter,
@@ -236,7 +241,9 @@ def _role(f, stem, origin, ticks, target, anchors, context, rate, meter):
             rows.append([int(ticks[slot]),frame,reason,bool(peer),predicted])
     repeats = (_repeats(f, stem, origin, ticks, pulse_evidence, rate, meter)
                if stem is not None and unresolved_bass else [])
-    return dict(columns=['guide_frame','observed_frame','kind','two_signal_support',
+    from .attack_displacement import exact_projection
+    result = dict(exact_phase=exact_projection(rows, target, anchors),
+                columns=['guide_frame','observed_frame','kind','two_signal_support',
                          'projected_offset_us'], cells=rows, stem_chunks=available,
                 partial_stem_chunks=partial, bass_bodies_without_front=unresolved_bass,
                 advisory=dict(stereo_only_columns=["slot","source_frame","kind","projected_us"],
@@ -249,6 +256,10 @@ def _role(f, stem, origin, ticks, target, anchors, context, rate, meter):
                 supported_per_division=[sum(p[3] for p in rows[i::4]) for i in range(4)],
                 no_raw_rise_per_division=[sum(p[1] is None for p in rows[i::4]) for i in range(4)],
                 check_projected_slots=[i for i,p in enumerate(rows) if p[4] is not None and abs(p[4])>3000])
+    if review_attacks:
+        from .attack_programme import review_summary
+        result["advisory"]["audition"] = review_summary(chunks, rows, target, anchors, rate)
+    return result
 
 
 def _profile_geometry(section, q, rate, meter, role, record):
@@ -330,8 +341,10 @@ def source_cells(path, warp, evidence, shared_beats, rate, *, context=None, beat
                     candidate = stack.enter_context(sf.SoundFile(layer['path']))
                     if candidate.samplerate==rate and candidate.channels==2:
                         stem, origin = candidate, first-round(stem_origin)
+                review = record and record.get("review_attacks") is True
                 result['roles'][role] = _role(f,stem,origin,ticks,target,
-                                              anchors,context,rate,beats_per_bar)
+                                              anchors,context,rate,beats_per_bar,
+                                              **({"review_attacks": True} if review else {}))
                 section = result["roles"][role]
                 section["clock"] = kind
                 _profile_geometry(section, q+first, rate, beats_per_bar, role, record)
