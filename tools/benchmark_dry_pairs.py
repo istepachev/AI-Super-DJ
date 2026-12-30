@@ -64,6 +64,7 @@ def score(bank, *, details=False):
     index, examples = [], []
     captured = []
     readings, missing = 0, 0
+    contacts, common = Counter(), Counter()
     for n, paths, ledgers in baseline.plans(bank):
         plan = before(paths)
         rate = plan["rate"]
@@ -87,6 +88,8 @@ def score(bank, *, details=False):
                 last = checks.describe(row, record, rate, row["slot"] in locked)
                 post[side].append(last)
                 if row["status"] == "measured":
+                    if row["role"] == "drums":
+                        contacts[first["verdict"]] += 1
                     totals["measured"] += 1
                     _audit(deck, first["verdict"], last["verdict"])
                 if details and first["verdict"] in {"over_3ms", "near_3ms"}:
@@ -96,6 +99,8 @@ def score(bank, *, details=False):
         for last, first in zip(double, pre["rows"]["b_minus_a"], strict=True):
             if last["slot"] != first["slot"]:
                 raise ValueError("Wrong subdivision when comparing decks")
+            if all(pre["rows"][s][first["slot"]]["status"] == "measured" for s in "ab"):
+                common[first["verdict"]] += 1
             _audit(pairs, first["verdict"], last["verdict"])
             if details and first["verdict"] in {"over_3ms", "near_3ms"}:
                 examples.append(dict(sequence=n, side="b-a", final=last["verdict"], **first))
@@ -103,7 +108,8 @@ def score(bank, *, details=False):
         raise ValueError("A fresh independent render has different input or observations")
     if programme._digest(captured) != PROGRAMME:
         raise ValueError("Renderer's short windows differ from the original measurement")
-    embedded = dict(digest=PROGRAMME, measured=readings, stable=readings-missing, unknown=missing)
+    embedded = dict(digest=PROGRAMME, measured=readings, stable=readings-missing, unknown=missing,
+                    individual=contacts, pair=common)
     return dict(cleared=False, totals=totals, programme=embedded,
                 individual=single, pair=joint, individual_final=deck,
                 pair_final=pairs, study=examples)

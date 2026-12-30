@@ -122,7 +122,10 @@ def test_all_early_positive_alerts_independently_recur_in_the_historical_master(
     from tools import benchmark_dry_pairs as bench
     score = bench.score(bench.baseline.read_bank(), details=True)
     assert not score["cleared"]
-    assert score["programme"] == dict(digest=bench.PROGRAMME, measured=4893, stable=3388, unknown=1505)
+    assert score["programme"] == dict(
+        digest=bench.PROGRAMME, measured=4893, stable=3388, unknown=1505,
+        individual=dict(within_250us=2878, within_3ms=450, near_3ms=12, over_3ms=48, unknown=1505),
+        pair=dict(within_250us=552, within_3ms=199, near_3ms=15, over_3ms=14, unknown=670))
     assert score["totals"] == dict(transitions=82, lanes=164, all_slots=11040,
                                    measured=5047, locked=40)
     assert score["individual"] == dict(unconfirmed=5916, outside_clip=77, unknown=1630,
