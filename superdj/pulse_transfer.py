@@ -71,7 +71,9 @@ def observe_deck(source_path, rendered_path, report, rate):
                 result[role]["transport"] = deck_residuals(part, verified, rate)
             if "audition" in part.get("advisory", {}):
                 from .attack_programme import readback
+                from .onset_programme import capture
                 result[role]["audition"] = readback(source, rendered, part, rate, _observe)
+                result[role]["audition"]["isolated"] = capture(source, rendered, part, rate)
     return result
 
 
@@ -172,6 +174,12 @@ def pair_forecast(outgoing, incoming, rate, *, project_incoming=False, project_o
         if a_transport and b_transport:
             from .attack_displacement import paired_residuals
             scope["transport"] = paired_residuals(a_transport, b_transport, rate)
+        if any("audition" in warp["rendered_subdivisions"][role] for warp, role in
+               ((outgoing, "tail"), (incoming, "head"))):
+            from .onset_programme import pair
+            checked = pair(outgoing, incoming, rate)
+            if checked:
+                scope["dry_readback"] = checked
     return dict(scope, **summary(0, n),
                 by_division=[summary(i, n, i) for i in range(4)],
                 by_third=[dict(summary(i, j), first_slot=i, end_exclusive=j)

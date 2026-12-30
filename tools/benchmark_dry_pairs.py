@@ -9,12 +9,34 @@ import argparse
 from collections import Counter
 import json
 
+from superdj import onset_programme as programme
 from superdj import onset_review as checks
 from tools import benchmark_subdivision_path as baseline
 from tools import review_dry_pair as dry
 
 
 ISOLATED = "9618488c5f91580ace361dc18f8c1640cfc86686c6481f8334793e218236f1ae"
+
+PROGRAMME = "fbcd0c5b330a2fb43782ebf34701d1c03f93f2b85890297b5778657388e23ca6"
+
+
+def _programme(sequence, side, job, rows, links):
+    """Match the renderer's two-signal subset on the very same deck audio."""
+    witnesses = []
+    cells, grid, phases = [], [], []
+    for c, row, link in zip(job["cells"], rows, links, strict=True):
+        supported = row["role"] == "drums" and row["status"] == "measured"
+        cells.append([c[0], row["source"], row["status"], supported, None])
+        grid.append(row["grid"])
+        phases.append(row["phase"] if supported else None)
+        witnesses.append(link if supported else None)
+    section = dict(cells=cells, target_frames=grid, exact_phase=phases)
+    values = programme._rows(section, job["source_frames"][-1], job["output_frames"][-1])
+    measurements = [v for v in witnesses if v is not None]
+    unknown = sum(checks.interval("isolated", v, job["rate"]) is None for v in measurements)
+    key = [sequence, side, job["source_pcm"], job["deck_pcm"],
+           programme._digest(values), programme._digest(witnesses)]
+    return key, len(measurements), unknown
 
 
 def before(paths):
@@ -40,6 +62,8 @@ def score(bank, *, details=False):
     totals = Counter()
     single, joint, deck, pairs = [Counter() for _ in range(4)]
     index, examples = [], []
+    captured = []
+    readings, missing = 0, 0
     for n, paths, ledgers in baseline.plans(bank):
         plan = before(paths)
         rate = plan["rate"]
@@ -52,6 +76,10 @@ def score(bank, *, details=False):
         post = {}
         for side in "ab":
             _, rows, locked = baseline.audit.unpack(paths[side])
+            key, measured, unknown = _programme(n, side, paths[side], rows, records[side])
+            captured.append(key)
+            readings += measured
+            missing += unknown
             totals["locked"] += len(locked)
             single.update(pre["summary"][side])
             post[side] = []
@@ -73,7 +101,11 @@ def score(bank, *, details=False):
                 examples.append(dict(sequence=n, side="b-a", final=last["verdict"], **first))
     if dry.identity(index) != ISOLATED:
         raise ValueError("A fresh independent render has different input or observations")
-    return dict(cleared=False, totals=totals, individual=single, pair=joint, individual_final=deck,
+    if programme._digest(captured) != PROGRAMME:
+        raise ValueError("Renderer's short windows differ from the original measurement")
+    embedded = dict(digest=PROGRAMME, measured=readings, stable=readings-missing, unknown=missing)
+    return dict(cleared=False, totals=totals, programme=embedded,
+                individual=single, pair=joint, individual_final=deck,
                 pair_final=pairs, study=examples)
 
 

@@ -10,6 +10,16 @@ from . import onset_review as checks
 from . import onset_route as route
 
 
+def read_contact(source, deck, frame, target, rate):
+    """The same five signed observations on an array or a complete local crop."""
+    data = route.isolated(source, deck, frame, target, rate)
+    obs = [[v["delta"], v["probe"]["status"], v["signed"]] for v in data["observations"]]
+    record = [obs, []]
+    if checks.interval("isolated", record, rate) != data["stable_range"]:
+        raise ValueError("Inconsistent isolated range")
+    return record
+
+
 def measure(source, deck, rows, rate):
     """Measure five displaced witnesses at each source click. No master input."""
     rate = route._integer(rate)
@@ -30,12 +40,7 @@ def measure(source, deck, rows, rate):
             continue
         if not 0 <= row["source"] < len(source):
             raise ValueError("Incomplete source samples")
-        data = route.isolated(source, deck, row["source"], row["target"], rate)
-        obs = [[v["delta"], v["probe"]["status"], v["signed"]] for v in data["observations"]]
-        record = [obs, []]
-        if checks.interval("isolated", record, rate) != data["stable_range"]:
-            raise ValueError("Inconsistent isolated range")
-        records.append(record)
+        records.append(read_contact(source, deck, row["source"], row["target"], rate))
     return records
 
 
