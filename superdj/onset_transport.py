@@ -25,7 +25,7 @@ def _db(left, right):
     return 10*math.log10(power(right)/power(left))
 
 
-def _delay(source, deck, row, rate):
+def _delay(source, deck, row, rate, *, spectrum=False):
     """Five blind searches and two local lengths, all on the same event."""
     frame, target = row["source"], row["target"]
     test = route.isolated(source, deck, frame, target, rate)
@@ -45,13 +45,19 @@ def _delay(source, deck, row, rate):
         for group in obs["probe"]["direct"]:
             votes.extend(v[0]+obs["delta"] for v in group if v[3])
     windows = transfer._windows(source, deck, frame, target, rate)
-    if not windows:
-        return None, "edge"
     slopes = [w for w in windows if w["order"] == 1]
-    if len(slopes) != 2 or any(w["score"] < .72 or w["gap"] < .15 for w in slopes):
-        return None, "weak_derivative"
     clear = [w["shift"] for w in windows if w["score"] >= .55 and w["gap"] >= .15]
     joint = votes+clear
+    extra = {}
+    if len(slopes) != 2 or any(w["score"] < .72 or w["gap"] < .15 for w in slopes):
+        if not spectrum:
+            return None, "weak_derivative" if windows else "edge"
+        from .onset_spectrum import stereo_witness
+        challenge = stereo_witness(source, deck, frame, target, rate)
+        if challenge is None:
+            return None, "weak_derivative" if windows else "edge"
+        extra["spectral_before"] = challenge
+        joint.extend(challenge["span"])
     if (max(joint)-min(joint))*4000 > rate:
         return None, "rival"
     shift = sorted(votes)[len(votes)//2]
@@ -59,7 +65,7 @@ def _delay(source, deck, row, rate):
     if max(map(abs, error))*4000 > rate:
         return None, "uncertain_rounding"
     return dict(shift=shift, observed=bounds, witnesses=windows,
-                votes=sorted(Counter(votes).items())), None
+                votes=sorted(Counter(votes).items()), **extra), None
 
 
 def _patch(deck, grid, i, target, shift, guards, rate):
@@ -115,14 +121,21 @@ def _limits(rows, grid, seen, avoid, extra):
     return frozen, guards
 
 
-def preview(source, deck, cells, source_frames, output_frames, rate, *, protected, contacts):
+def preview(source, deck, cells, source_frames, output_frames, rate, *, protected, contacts, check_aperture=False, check_bands=False):
     """Try corrections only on single, witnessed drum onsets.
 
     Cells are (original tick, role, source offset, approved control change).
     Include all manual, secondary, disputed, clipped and already repaired
     slots in protected. Contacts are other guarded absolute output samples.
-    Both lists are mandatory. Never use this preview as a render decision.
+    Both lists are mandatory. With check_aperture, test a newly observed
+    bright attack against the *unedited* deck before accepting the preview.
+    With check_bands, run independent left/right band tests on a weak
+    derivative before and after the edit. Never use as a render decision.
     """
+    if type(check_bands) is not bool:
+        raise ValueError("Expected an explicit spectral control")
+    if type(check_aperture) is not bool:
+        raise ValueError("Expected an explicit aperture control")
     rows = route.clock(cells, source_frames, output_frames)
     grid = list(map(route._integer, output_frames))
     x = list(map(route._integer, source_frames))
@@ -153,7 +166,7 @@ def preview(source, deck, cells, source_frames, output_frames, rate, *, protecte
         if 2*abs(row["target"]-grid[i]) >= min(grid[i+1]-grid[i], grid[i]-grid[i-1]):
             refuse(i, "outside_cell")
             continue
-        evidence, reason = _delay(source, deck, row, rate)
+        evidence, reason = _delay(source, deck, row, rate, spectrum=check_bands)
         if reason:
             refuse(i, reason)
             continue
@@ -179,6 +192,18 @@ def preview(source, deck, cells, source_frames, output_frames, rate, *, protecte
         changed = {i for i, (a, b) in enumerate(zip(seen, updated, strict=True), 1)
                    if a != b and (a["offset"] is not None or b["offset"] is not None
                                   or "competing_offset" in a or "competing_offset" in b)}
+        if check_aperture:
+            from .onset_aperture import confirm
+            for entry in report["changed"]:
+                i = entry["slot"]
+                entry.pop("supplementary", None)
+                if i not in changed:
+                    continue
+                extra = confirm(source, deck, output, x, grid, rows[i], entry,
+                                seen[i-1], updated[i-1], rate)
+                if extra is not None:
+                    entry["supplementary"] = extra
+                    changed.remove(i)
         if changed:
             slots = {entry["slot"] for entry in report["changed"]}
             # An unexplained change outside the patches is a full veto.
@@ -196,6 +221,19 @@ def preview(source, deck, cells, source_frames, output_frames, rate, *, protecte
             row = rows[i]
             z = route.isolated(source, output, row["source"], row["target"], rate)
             after = z["stable_range"]
+            if "spectral_before" in entry and after is not None:
+                from .onset_spectrum import stereo_witness
+                proof = stereo_witness(source, output, row["source"], row["target"], rate)
+                prior = entry["spectral_before"]
+                if proof is not None and set(prior["bands"]) <= set(proof["bands"]):
+                    span = [*after, *proof["span"], *(t-entry["shift"] for t in prior["span"])]
+                    if ((max(span)-min(span))*4000 <= rate
+                            and max(map(abs, route.residual(row, [min(span), max(span)])))*4000 <= rate):
+                        entry["spectral_after"] = proof
+                    else:
+                        after = None
+                else:
+                    after = None
             if after is None or max(map(abs, route.residual(row, after)))*4000 > rate:
                 output[entry["start"]:entry["stop"]] = deck[entry["start"]:entry["stop"]]
                 refuse(i, "remeasure")

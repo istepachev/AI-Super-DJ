@@ -99,12 +99,17 @@ def write_preview(target, preview, rate, proof):
 
 def read_pair(source, output, clock):
     """Read two complete lossless files. The caller limits the processing scope."""
+    _clock(clock)
+    return read_lossless(source, output, clock["rate"])
+
+
+def read_lossless(source, output, rate):
+    """Load a bound source and unmastered transition deck at the original rate."""
     if source.samefile(output):
         raise ValueError("Use a source and a separate deck")
-    _clock(clock)
     with sf.SoundFile(source) as raw, sf.SoundFile(output) as deck:
         for item in (raw, deck):
-            if (item.channels != 2 or item.samplerate != clock["rate"]
+            if (item.channels != 2 or item.samplerate != rate
                     or item.format not in {"WAV", "WAVEX", "FLAC", "RF64"}
                     or item.subtype not in {"FLOAT", "PCM_16", "PCM_24"}):
                 raise ValueError("Use lossless stereo files at the measured rate")

@@ -157,3 +157,61 @@ def test_new_bright_contact_triggers_local_revert_and_fresh_full_check(monkeypat
         np.testing.assert_array_equal(out[:len(x)], deck[:len(x)])
         np.testing.assert_array_equal(seen[-1], out)
         assert not np.array_equal(out, deck)
+
+
+@pytest.mark.parametrize("rate", [32000, 44100, 48000, 88200, 96000])
+def test_spectral_preview_is_additional_and_requires_both_channels(monkeypatch, rate):
+    args = example(round(.003*rate), rate)
+    source, deck, cells, grid, _, _ = args
+    before = source.copy()
+    # Isolate a rejected derivative, then actually repeat the independent
+    # channel measurements on the dry signal and its proposed translation.
+    monkeypatch.setattr(stage.transfer, "_windows", lambda *data: [])
+    assert not stage.preview(*args, protected=[], contacts=[])[1]["changed"]
+    out, proof = stage.preview(*args, protected=[], contacts=[], check_bands=True)
+    entry, = proof["changed"]
+    assert entry["spectral_before"]["span"] == [round(.003*rate)]*2
+    assert entry["spectral_after"]["span"] == [0, 0]
+    for k in ("spectral_before", "spectral_after"):
+        assert len(entry[k]["bands"]) >= 3
+        assert len(entry[k]["channels"]) == 2
+    np.testing.assert_array_equal(source, before)
+    assert not np.array_equal(out, deck)
+    source[:, 1] = 0.
+    deck[:, 1] = 0.
+    rolled_back, limits = stage.preview(*args, protected=[], contacts=[], check_bands=True)
+    assert not limits["changed"]
+    np.testing.assert_array_equal(rolled_back, deck)
+
+
+@pytest.mark.parametrize("mode", ["left", "right", "ambiguous", "silence"])
+def test_split_stereo_rejects_a_rival_lag(mode):
+    from superdj.onset_spectrum import stereo_witness
+    source, y, cells, grid, _, rate = example(-134)
+    target = grid[2]+cells[2][2]
+    if mode == "silence":
+        y[:] = 0
+    elif mode == "ambiguous":
+        y += np.roll(y, 160, axis=0)
+    else:
+        side = int(mode == "left")
+        y[:, side] = np.roll(y[:, side], 27)
+    assert stereo_witness(source, y, target, target, rate) is None
+
+
+def test_spectral_candidate_must_pass_again_after_edit(monkeypatch):
+    from superdj import onset_spectrum as test
+    args = example(140)
+    before = test.stereo_witness
+    calls = []
+
+    def lost(*data):
+        calls.append(True)
+        return before(*data) if len(calls) == 1 else None
+
+    monkeypatch.setattr(test, "stereo_witness", lost)
+    monkeypatch.setattr(stage.transfer, "_windows", lambda *data: [])
+    out, proof = stage.preview(*args, protected=[], contacts=[], check_bands=True)
+    assert len(calls) == 2
+    assert proof["refused"] == [[2, "remeasure"]]
+    np.testing.assert_array_equal(out, args[1])
