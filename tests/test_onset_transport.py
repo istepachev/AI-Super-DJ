@@ -1,0 +1,122 @@
+"""The intended phase survives the translation. A measurement is never a pin."""
+import pytest
+import numpy as np
+from superdj import onset_transport as stage
+from superdj import onset_route as route
+
+
+def example(shift, rate=48000, phase=.01375):
+    step = round(rate*.150)
+    clock = [step*i for i in range(5)]
+    rng = np.random.default_rng(rate)
+    x = rng.normal(0, .009, (clock[-1], 2)).astype("f")
+    phase = round(phase*rate)
+    at = clock[2]+phase
+    length = round(.019*rate)
+    env = np.hanning(length*2)[length:]
+    x[at:at+length] += rng.normal(0, .09, (length, 2))*env[:, None]
+    y = np.roll(x, shift, axis=0)
+    cells = [(t, "unconfirmed", None, 0) for t in clock[:-1]]
+    cells[2] = (clock[2], "drums", phase, 0)
+    return x, y, cells, clock, clock, rate
+
+
+@pytest.mark.parametrize("rate", [32000, 44100, 48000, 88200, 96000])
+@pytest.mark.parametrize("seconds", [-.004, .001])
+def test_restore_observed_attack_with_swing_without_moving_another_cell(rate, seconds):
+    shift = round(seconds*rate)
+    args = example(shift, rate)
+    x, y, cells, starts, targets, _ = args
+    before = y.copy()
+    after, report = stage.preview(*args, protected=[], contacts=[])
+    assert np.array_equal(before, y) and not report["cleared"]
+    assert report["candidate_only"] and not report["refused"]
+    assert len(report["changed"]) == 1
+    row = report["changed"][0]
+    assert row["shift"] == shift and row["slot"] == 2 and row["after"] == [0, 0]
+    expected = targets[2]+cells[2][2]
+    assert row["target"] == expected and row["target"] != targets[2]
+    length = round(.010*rate)
+    np.testing.assert_array_equal(after[expected-length:expected+length],
+                                  x[expected-length:expected+length])
+    np.testing.assert_array_equal(y[:row["start"]], after[:row["start"]])
+    np.testing.assert_array_equal(y[row["stop"]:], after[row["stop"]:])
+    assert len(row["joins"]) == 2 and all(j["quality"]["passed"] for j in row["joins"])
+    assert abs(report["db"]) <= .1 and abs(row["db"]) <= 1.
+
+
+@pytest.mark.parametrize("case", ["frozen", "manual_neighbour", "zero", "late", "early",
+                                  "silent", "tempo", "ambiguous", "unconfirmed", "other"])
+def test_must_abstain_without_full_proof(case):
+    delay = {"zero": 0, "late": 600, "early": -600, "tempo": 11}.get(case, 160)
+    args = example(delay)
+    x, y, cells, starts, targets, rate = args
+    nearby = [targets[2]+650] if case == "manual_neighbour" else []
+    if case == "silent":
+        x[:] = 0
+    if case == "ambiguous":
+        y[:, 1] = np.roll(x[:, 1], -delay)
+    if case in {"other", "unconfirmed"}:
+        cells[2] = (targets[2], case, None if case == "unconfirmed" else 660, 0)
+    out, proof = stage.preview(*args, protected=[2] if case == "frozen" else [],
+                               contacts=nearby)
+    assert not proof["changed"]
+    assert proof["db"] == 0.
+    np.testing.assert_array_equal(out, y)
+
+
+def test_late_neighbour_spilling_into_another_cell_remains_unchanged():
+    args = example(155)
+    x, y, cells, grid, _, rate = args
+    cells[3] = (grid[3], "drums", -grid[1]+790, 0)
+    out, report = stage.preview(*args, protected=[], contacts=[])
+    assert not report["changed"]
+    np.testing.assert_array_equal(out, y)
+
+
+@pytest.mark.parametrize("bad", ["shift", "pin", "contact", "unmatched", "rate", "shared"])
+def test_bad_public_controls_are_rejected(bad):
+    args = list(example(132))
+    if bad == "shift":
+        args[2][2] = (args[3][2], "drums", 660, 4)
+    if bad == "rate":
+        args[-1] = 22050
+    if bad == "unmatched":
+        args[1] = args[1][:-1]
+    if bad == "shared":
+        args[1] = args[0]
+    with pytest.raises(ValueError):
+        stage.preview(*args, protected=[-1] if bad == "pin" else [],
+                      contacts=[len(args[1])] if bad == "contact" else [])
+
+
+def test_after_readback_failure_rolls_back_both_channels(monkeypatch):
+    args = example(174)
+    take = route.isolated
+    calls = []
+
+    def damaged(*data):
+        calls.append(True)
+        value = take(*data)
+        return value if len(calls) == 1 else dict(value, stable_range=[14, 14])
+
+    monkeypatch.setattr(route, "isolated", damaged)
+    out, report = stage.preview(*args, protected=[], contacts=[])
+    assert len(calls) == 2 and report["refused"] == [[2, "remeasure"]]
+    np.testing.assert_array_equal(args[1], out)
+
+
+def test_whole_deck_headroom_guard_after_local_acceptance(monkeypatch):
+    args = example(-156)
+    measure = stage._db
+
+    def over(a, b):
+        if len(a) == len(args[1]) and not np.array_equal(a, b):
+            return .100001
+        return measure(a, b)
+
+    monkeypatch.setattr(stage, "_db", over)
+    out, report = stage.preview(*args, protected=[], contacts=[])
+    assert report["refused"] == [[2, "deck_gain"]]
+    assert report["attempted_db"] > .10 and report["db"] == 0.
+    np.testing.assert_array_equal(args[1], out)
