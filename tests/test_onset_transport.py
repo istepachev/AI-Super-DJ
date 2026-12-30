@@ -215,3 +215,28 @@ def test_spectral_candidate_must_pass_again_after_edit(monkeypatch):
     assert len(calls) == 2
     assert proof["refused"] == [[2, "remeasure"]]
     np.testing.assert_array_equal(out, args[1])
+
+
+@pytest.mark.parametrize("peak", [-1., 1.])
+def test_full_scale_deck_is_a_refusal_without_modifying_a_single_sample(peak):
+    args = example(35)
+    x, y, cells, clock, _, _ = args
+    cells[1] = (clock[1], "drums", 0, 0)
+    y[-1, 0] = peak
+    retained = y.copy()
+    result, audit = stage.preview(*args, protected=[1], contacts=[])
+    assert audit["refused"] == [[1, "protected"], [2, "input_peak"]]
+    assert audit["full_scale"] == 1 and audit["counts"] == {"protected": 1, "input_peak": 1}
+    assert not audit["cleared"] and not audit["changed"]
+    assert np.array_equal(result, retained) and np.array_equal(retained, y)
+    assert not np.shares_memory(result, y)
+    y[0, 1] = 1.001
+    with pytest.raises(ValueError):
+        stage.preview(*args, protected=[], contacts=[])
+    y[0, 1] = np.nan
+    with pytest.raises(ValueError):
+        stage.preview(*args, protected=[], contacts=[])
+    x[0, 0] = np.nan
+    y[0, 1] = 0.
+    with pytest.raises(ValueError):
+        stage.preview(*args, protected=[], contacts=[])

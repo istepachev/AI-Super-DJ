@@ -145,6 +145,24 @@ def preview(source, deck, cells, source_frames, output_frames, rate, *, protecte
     if (rate < 32000 or x[-1] > len(source) or grid[-1] != len(deck) or
             not fixed <= set(range(len(cells))) or any(not 0 <= t < len(deck) for t in limits)):
         raise ValueError("Invalid input bounds")
+    # Full-scale samples are a rejection for this entire deck. Account for
+    # every slot without attempting a repair or normalizing the input.
+    if (deck.ndim == 2 and deck.shape[1] == 2 and deck.dtype.kind == "f"
+            and deck.size and np.max(np.abs(deck)) == 1.
+            and np.isfinite(deck).all() and not np.shares_memory(source, deck)):
+        if (source.ndim != 2 or source.shape[1] != 2 or source.dtype.kind != "f"
+                or not np.isfinite(source).all() or len(grid) < 3
+                or any(b-a < .060*rate for points in (x, grid)
+                       for a, b in zip(points[1:-1], points[2:-1]))):
+            raise ValueError("Invalid source or subdivision clock")
+        refused = [[i, "protected" if i in fixed else "input_peak"]
+                   for i, row in enumerate(rows)
+                   if i and row["role"] == "drums" and row["status"] == "measured"]
+        return deck.copy(), dict(schema="subdivision-preview-v1", candidate_only=True,
+                                 cleared=False, protected=sorted(fixed), changed=[],
+                                 refused=refused, full_scale=int(np.count_nonzero(np.abs(deck) == 1.)),
+                                 counts=dict(Counter(reason for _, reason in refused)),
+                                 attempted_db=0., db=0.)
     src, dst, _, _, _ = transfer._inputs(source, deck, x[1:-1], grid[1:-1], rate, {}, ())
     seen = measure_deck_fronts(source, deck, src, dst, rate)
     fixed, guards = _limits(rows, grid, seen, fixed, limits)
