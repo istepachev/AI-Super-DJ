@@ -3,6 +3,7 @@ import numpy as np
 import pytest
 from scipy.signal import butter, sosfilt
 
+from superdj import onset_empty
 from superdj.onset_step import bass_step
 
 
@@ -58,3 +59,42 @@ def test_prior_outside_neighbourhood_and_unusable_audio_are_excluded():
     assert bass_step(x, t, 5000, None, 16000) is None
     x[t-20, 1] = np.inf
     assert bass_step(x, t, 5000, None, 48000) is None
+
+
+@pytest.mark.parametrize("rate", [32000, 44100, 48000, 88200, 96000])
+def test_steps_in_empty_positions_agree_in_both_directions(rate):
+    x, t = _scene(rate)
+    width = round(.105*rate)
+    for shift in (-round(.017*rate), 0, round(.017*rate)):
+        moved = np.roll(x, shift, axis=0)
+        report = onset_empty.isolated_step(moved, t-123, width, rate)
+        assert report and report["frame"] == t+shift
+        assert report["method"] == "isolated_step" and report["advisory_only"]
+        assert all(v["frame"] == t+shift for v in report["edges"]+report["reverse"])
+        assert all(v["strength"] >= 8 and v["ratio"] >= 2 for v in report["edges"])
+
+
+def test_one_bright_rival_in_reverse_time_vetoes_the_point(monkeypatch):
+    x, t = _scene(48000)
+    original = onset_empty._scan
+
+    def rival(*args):
+        vote = original(*args)
+        if vote["after"] and vote["order"] == 14:
+            return dict(vote, frame=t+13, strength=10., ratio=3.)
+        return vote
+
+    monkeypatch.setattr(onset_empty, "_scan", rival)
+    assert onset_empty.isolated_step(x, t, 5000, 48000) is None
+
+
+def test_empty_cell_is_not_permission_to_use_a_click_or_an_edge():
+    x, t = _scene(48000, pan=(0., 0.))
+    x[t] = .4
+    for guide in (0, t, len(x)-5):
+        assert onset_empty.isolated_step(x, guide, 5000, 48000) is None
+    x[t:] = .2
+    assert onset_empty.isolated_step(x, t, 5000, 48000) is None
+    assert onset_empty.isolated_step(np.zeros_like(x), t, 5000, 48000) is None
+    x[t] = np.nan
+    assert onset_empty.isolated_step(x, t, 5000, 48000) is None

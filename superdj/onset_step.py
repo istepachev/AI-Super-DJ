@@ -85,6 +85,13 @@ def _measure(x, guide, width, prior, rate):
             any(abs(v["frame"]-at)*20000 > rate for v in edges)):
         return
     axis = np.asarray(edges[1]["axis"])
+    return confirm_step(x, guide, width, prior, rate, at, edges, axis)
+
+
+def confirm_step(x, guide, width, prior, rate, at, edges, axis):
+    """Use only the neighbourhood of an independently located candidate."""
+    radius = min(width//2, round(.085*rate))
+    start, stop = guide-radius+1, guide+radius
     views = []
     for tp, pre in ((6, .024), (14, .034), (26, .040)):
         view = _response(x, at, rate, max(4, round(tp*rate/48000)), pre, axis)

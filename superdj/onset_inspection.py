@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .onset_burst import noise_start
+from .onset_empty import isolated_step
 from .onset_noise_edge import noise_edge
 from .onset_spatial import spatial_sweep
 from .onset_step import bass_step
@@ -17,6 +18,8 @@ def _observe(source, guide, width, prior, rate):
         proposal = noise_edge(source, guide, width, prior, rate)
         if proposal is None:
             proposal = bass_step(source, guide, width, prior, rate)
+        if proposal is None and prior is None:
+            proposal = isolated_step(source, guide, width, rate)
         if proposal is not None:
             observations.append(proposal)
     return observations
