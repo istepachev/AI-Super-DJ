@@ -7,9 +7,7 @@ import gzip
 import hashlib
 import json
 from pathlib import Path
-import subprocess
 
-import numpy as np
 
 from superdj import attack_short_match as short
 from superdj.resource_limits import limit_scope
@@ -55,16 +53,7 @@ def measure(paths, ffmpeg):
     recordings = []
     for key, case, planned in _plans():
         digest = case["sha256"]
-        path = Path(paths[digest])
-        if not path.is_absolute() or phrase.contexts.content_hash(path) != digest:
-            raise ValueError("Unverified audio for "+key)
-        cmd = phrase.contexts.audio._command(path, RATE, 2, ffmpeg)+["pipe:1"]
-        pcm = np.frombuffer(subprocess.check_output(
-            cmd, timeout=180, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)),
-            dtype="<f4").reshape(-1, 2)
-        for start, stop, reserved, *_ in case["crops"]:
-            if phrase.contexts._pcm_digest(pcm[start:stop]) != reserved:
-                raise ValueError("Decoded audio changed")
+        pcm = phrase.verified_stereo(key, case, paths, ffmpeg)
         rows = []
         for i, group, guide, width, refs, _ in planned:
             links = [[ref, short.observe(pcm, guide, width, ref[2], RATE)] for ref in refs]

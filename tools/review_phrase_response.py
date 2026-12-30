@@ -70,20 +70,27 @@ def pairs(rows, meter):
         yield k+1, group, ref
 
 
+def verified_stereo(key, case, paths, ffmpeg):
+    """Read an authorized local source, checking both file and decoded windows."""
+    digest = case["sha256"]
+    path = Path(paths[digest])
+    if not path.is_absolute() or contexts.content_hash(path) != digest:
+        raise ValueError("Wrong audio recording for "+key)
+    cmd = contexts.audio._command(path, contexts.RATE, 2, ffmpeg)+["pipe:1"]
+    pcm = np.frombuffer(subprocess.check_output(
+        cmd, timeout=180, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)),
+        dtype="<f4").reshape(-1, 2)
+    for start, stop, reserved, *_ in case["crops"]:
+        if contexts._pcm_digest(pcm[start:stop]) != reserved:
+            raise ValueError("Different source window")
+    return pcm
+
+
 def record(paths, ffmpeg):
     result = []
     for key, case, rows in _index():
         digest = case["sha256"]
-        path = Path(paths[digest])
-        if not path.is_absolute() or contexts.content_hash(path) != digest:
-            raise ValueError("Wrong audio recording for "+key)
-        cmd = contexts.audio._command(path, contexts.RATE, 2, ffmpeg)+["pipe:1"]
-        pcm = np.frombuffer(subprocess.check_output(
-            cmd, timeout=180, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)),
-            dtype="<f4").reshape(-1, 2)
-        for start, stop, reserved, *_ in case["crops"]:
-            if contexts._pcm_digest(pcm[start:stop]) != reserved:
-                raise ValueError("Different source window")
+        pcm = verified_stereo(key, case, paths, ffmpeg)
         data = []
         for i, group, ref in pairs(rows, case["meter"]):
             trial = None
