@@ -27,12 +27,48 @@ def _departure(pcm, t, rate):
     return found
 
 
+def _competing_body(pcm, prior, proposed, rate):
+    """Compare disjoint stereo bodies, never the guide distance as a score.
+
+    A louder high-frequency tick can precede a fuller percussive event. A
+    separate transient should not replace an existing time just because
+    its spectral novelty was large. Check attacks, not the surrounding bed.
+    """
+    wins = [round(.001*rate*ms) for ms in (5, 10, 15)]
+    if abs(prior-proposed) < wins[-1]:
+        return
+    if min(prior, proposed) < 0 or max(prior, proposed)+wins[-1] > len(pcm):
+        return dict(reason="incomplete_body")
+    ratios = []
+    for length in wins:
+        original, candidate = [float(np.mean(pcm[t:t+length].astype(float)**2))
+                               for t in (prior, proposed)]
+        if (not np.isfinite([original, candidate]).all() or
+                max(original, candidate) < 1.e-10):
+            return dict(reason="incomplete_body")
+        ratios.append(candidate/max(original, 1.e-10))
+    if sum(value > 1. for value in ratios) < 2:
+        return dict(reason="competing_body", powers=ratios)
+
+
 def conflict(pcm, rate, prior, reason, proposal):
     """Return a structured veto only. No replacement is chosen here."""
-    if prior is None or reason not in ("original_stereo", "joint_stereo", "projected_stereo"):
+    if prior is None:
         return
     t = proposal["frame"]
     primary = dict(prior=int(prior), proposed=int(t), method=proposal["method"])
+    if proposal["method"] in ("spectrum", "difference", "noise", "impulse", "step"):
+        veto = _competing_body(pcm, prior, t, rate)
+        if veto:
+            return dict(primary, **veto)
+    if reason not in ("original_stereo", "joint_stereo", "projected_stereo"):
+        return
+    if proposal["method"] == "curvature" and abs(t-prior)*2000 <= rate:
+        # A nearby corner may just be the end of the same rise. Require
+        # independent local evidence from both orders of stereo difference.
+        signal = _departure(pcm, t, rate)
+        if not signal or not np.isfinite(signal).all() or min(signal) < 10.:
+            return dict(primary, reason="ambiguous_corner", contrasts=signal)
     if proposal["method"] == "sustained_broadband":
         # A nearby run inside two timing tolerances cannot, on its own,
         # separate a new attack from the continued rise of this attack.
