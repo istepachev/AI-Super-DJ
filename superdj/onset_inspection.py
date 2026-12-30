@@ -1,6 +1,7 @@
 """Additional stereo listening markers. Never substitute them for a drum vote."""
 from __future__ import annotations
 
+from .attack_arbitration import conflict
 from .onset_bass_profile import bass_contact
 from .onset_broadband import directional_burst
 from .onset_burst import noise_start
@@ -75,7 +76,7 @@ def recheck_contact(source, guide, width, prior, rate):
                 shifts=[-step, step])
 
 
-def inspect_remaining(source, guides, cells, rate):
+def inspect_remaining(source, guides, cells, rate, *, observations=None):
     """Run only after completing the original listening pass and arbitration.
 
     A previous disagreement, veto or protected mark is conclusive here.
@@ -90,4 +91,9 @@ def inspect_remaining(source, guides, cells, rate):
         width = min(abs(guide-int(guides[k])) for k in (i-1, i+1) if 0 <= k < len(guides))
         result = recheck_contact(source, guide, width, cell["original"], rate)
         if result is not None:
+            if observations is not None:
+                veto = conflict(source, rate, cell["original"], observations[i].get("reason"), result)
+                if veto:
+                    cell.update(refused_proposal=result, stereo_veto=veto)
+                    continue
             cell.update(status="source_only", first=result["frame"], proposal=result)

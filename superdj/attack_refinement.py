@@ -409,5 +409,5 @@ def audition(source, guides, rows, rate, *, drums=None):
         if evidence:
             cell.update(status="paired_review", source_rechecks=times, drum_check=evidence)
     with local_fits():
-        inspect_remaining(source, g, cells, rate)
+        inspect_remaining(source, g, cells, rate, observations=rows)
     return cells

@@ -51,6 +51,37 @@ def _competing_body(pcm, prior, proposed, rate):
         return dict(reason="competing_body", powers=ratios)
 
 
+def _edge_power(pcm, t, rate, window_ms, *, high):
+    """Energy ratio at this onset, with the difference aligned at the last sample."""
+    n = round(rate * window_ms / 1000)
+    order = 3 if high else 0
+    if n < 2 or t < n + order or t + n > len(pcm):
+        return None
+    samples = pcm[t-n-order:t+n].astype(float)
+    if order:
+        samples = np.diff(samples, n=order, axis=0)
+    before, after = [float(np.mean(x*x)) for x in (samples[:n], samples[n:])]
+    if not np.isfinite([before, after]).all() or after < 1.e-12:
+        return None
+    return after / max(before, 1.e-12)
+
+
+def new_noise_edge(pcm, t, rate):
+    """A later ringing partial needs its own broadband attack above the tail."""
+    levels = [_edge_power(pcm, t, rate, ms, high=True) for ms in (2, 4, 8)]
+    return all(q is not None for q in levels) and sum(q >= 2. for q in levels) >= 2
+
+
+def _rising_spectrum(pcm, t, rate):
+    # A tonal sweep can generate spectral flux on a falling amplitude.
+    # Require either the stereo body or its innovations to rise locally.
+    for high in (False, True):
+        ratios = [_edge_power(pcm, t, rate, ms, high=high) for ms in (1.5, 2, 3)]
+        if all(r is not None for r in ratios) and sum(r > 1. for r in ratios) >= 2:
+            return True
+    return False
+
+
 def conflict(pcm, rate, prior, reason, proposal):
     """Return a structured veto only. No replacement is chosen here."""
     if prior is None:
@@ -61,6 +92,14 @@ def conflict(pcm, rate, prior, reason, proposal):
         veto = _competing_body(pcm, prior, t, rate)
         if veto:
             return dict(primary, **veto)
+    if (proposal["method"] == "spectrum" and reason == "outer_sweep"
+            and not _rising_spectrum(pcm, t, rate)):
+        return dict(primary, reason="sweep_without_rise")
+    if (proposal["method"] == "tonal_decay" and reason == "masked_waveform"
+            and 0 < (t-prior)*2000 <= rate):
+        # A fitted decaying tone can start on the rising flank of the same
+        # obscured hit. Overlapping uncertainty cannot establish a second edge.
+        return dict(primary, reason="decay_inside_waveform")
     if reason not in ("original_stereo", "joint_stereo", "projected_stereo"):
         return
     if proposal["method"] == "curvature" and abs(t-prior)*2000 <= rate:
@@ -74,6 +113,11 @@ def conflict(pcm, rate, prior, reason, proposal):
         # separate a new attack from the continued rise of this attack.
         if any(abs(q-prior)*2000 <= rate for q in proposal["trials"]):
             return dict(primary, reason="overlapping_uncertainty")
+    # A projected front may not be sample-local. Only direct or joint
+    # stereo observations establish a competing contact in this interval.
+    if (proposal["method"] == "bass_slope" and reason in ("original_stereo", "joint_stereo")
+            and 0 < (t-prior)*4000 <= rate):
+        return dict(primary, reason="slope_inside_stereo")
     if proposal["method"] == "bass_slope" and t < prior:
         # A sustained oscillator may fit the body very well while placing
         # its leading edge before any measurable sample change.

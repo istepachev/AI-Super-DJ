@@ -12,6 +12,7 @@ from numbers import Integral
 import numpy as np
 from scipy.signal import find_peaks
 
+from .attack_arbitration import new_noise_edge
 from .attack_bass import bass_slope
 from .attack_ramp import _kernel, slope_pair
 from .attack_sweep import _pitch_observations, _whiten, bass_sweep
@@ -152,6 +153,8 @@ def _ringing_noise(x, t, rate, prior):
         return
     frames = sorted(v["frame"] for v in views)
     if (frames[2]-frames[0])*8000 > rate:
+        return
+    if not all(new_noise_edge(x, n, rate) for n in set(frames)):
         return
     return dict(method="ringing_noise", frame=frames[1], views=views, peak=peaks[0],
                 trials=[frames[1], frames[0], frames[2]])
