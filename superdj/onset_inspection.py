@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .onset_bass_profile import bass_contact
+from .onset_broadband import directional_burst
 from .onset_burst import noise_start
 from .onset_decay import decay_contact
 from .onset_empty import isolated_step
@@ -42,6 +43,8 @@ def _observe(source, guide, width, prior, rate):
             proposal = bass_contact(source, guide, width, prior, rate)
         if proposal is None:
             proposal = resonance_contact(source, guide, width, prior, rate)
+        if proposal is None and prior is not None:
+            proposal = directional_burst(source, guide, width, prior, rate)
         if proposal is not None:
             observations.append(proposal)
     return observations

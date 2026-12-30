@@ -72,16 +72,8 @@ def _profiles(rate, order):
     return h, r, lengths, blurred
 
 
-def _fit(pcm, seed, axis, rate):
-    order, at = seed["order"], seed["seed"]
-    half = round(.011*rate)
-    y = np.diff(pcm[at-half-order:at+half].astype(float)@axis, n=order)
-    pre = y[half-round(rate*.006):half-round(rate*.002)]
-    post = y[half+round(rate*.00145):half+round(rate*.0048)]
-    floor = max(np.mean(pre**2), np.median(pre**2)*1.5, 1.e-12)
-    scale = np.mean(post**2)-floor
-    if scale < 24*floor:
-        return
+def variance_fit(y, half, at, scale, rate, order):
+    """Build the same integer-origin likelihood surface for one projection."""
     h, r, lengths, growth = _profiles(rate, order)
     tape = y[half-h:half+2*h]**2
     shifts = np.arange(-r, r+1)
@@ -98,6 +90,20 @@ def _fit(pcm, seed, axis, rate):
         return dict(frame=at+shift, duration=float(lengths[i]), gap=gap,
                     scale=float(level), floor=float(background), boundary=abs(shift) == r)
 
+    return pick, lengths[-1]
+
+
+def _fit(pcm, seed, axis, rate):
+    order, at = seed["order"], seed["seed"]
+    half = round(.011*rate)
+    y = np.diff(pcm[at-half-order:at+half].astype(float)@axis, n=order)
+    pre = y[half-round(rate*.006):half-round(rate*.002)]
+    post = y[half+round(rate*.00145):half+round(rate*.0048)]
+    floor = max(np.mean(pre**2), np.median(pre**2)*1.5, 1.e-12)
+    scale = np.mean(post**2)-floor
+    if scale < 24*floor:
+        return
+    pick, limit = variance_fit(y, half, at, scale, rate, order)
     loc = pick(1.45, floor)["frame"]-at+half
     observed = y[loc:loc+round(.004*rate)]
     if np.max(abs(observed))**2 > 25*np.mean(observed**2):
@@ -110,7 +116,7 @@ def _fit(pcm, seed, axis, rate):
         for level in (1.1, 1.8):
             view = pick(level, background)
             if (view["boundary"] or view["gap"] < 8 or
-                    not rate*.0002 <= view["duration"] < lengths[-1]):
+                    not rate*.0002 <= view["duration"] < limit):
                 return
             fits.append(view)
     return dict(**seed, fits=fits)
