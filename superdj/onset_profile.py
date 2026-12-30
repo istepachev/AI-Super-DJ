@@ -6,9 +6,33 @@ Intervals are in sample frames unless marked as seconds or milliseconds.
 """
 from __future__ import annotations
 
+from numbers import Integral
+
 import numpy as np
 
 from .onset_sweep_model import _innovation
+
+
+def checked_cell(x, guide, width, prior, rate):
+    """Validate stereo, full cell and the support of every background fit."""
+    if (not isinstance(x, np.ndarray) or x.ndim != 2 or x.shape[1] != 2
+            or x.dtype.kind != "f" or any(not isinstance(t, Integral) or isinstance(t, bool)
+                                         for t in (guide, width, prior, rate) if t is not None)
+            or guide is None or width is None or rate is None):
+        return
+    guide, width, rate = int(guide), int(width), int(rate)
+    prior = None if prior is None else int(prior)
+    if (not 32000 <= rate <= 96000 or not .04*rate <= width <= .5*rate
+            or prior is not None and 2*abs(prior-guide) >= width):
+        return
+    half = (width-1)//2
+    radius = half+round(.05*rate)
+    if guide-radius < 0 or guide+radius >= len(x):
+        return
+    block = x[guide-radius:guide+radius+1]
+    if not np.isfinite(block).all() or np.max(abs(block)) >= 1.:
+        return
+    return guide, half, prior, rate
 
 
 def _profile(innovations, kernel, wave, lower, upper, max_rise, *, hop=1):

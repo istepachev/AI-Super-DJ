@@ -1,6 +1,7 @@
 """Additional stereo listening markers. Never substitute them for a drum vote."""
 from __future__ import annotations
 
+from .onset_bass_profile import bass_contact
 from .onset_burst import noise_start
 from .onset_decay import decay_contact
 from .onset_empty import isolated_step
@@ -37,6 +38,8 @@ def _observe(source, guide, width, prior, rate):
             proposal = decay_contact(source, guide, width, prior, rate)
         if proposal is None:
             proposal = harmonic_contact(source, guide, width, prior, rate)
+        if proposal is None:
+            proposal = bass_contact(source, guide, width, prior, rate)
         if proposal is not None:
             observations.append(proposal)
     return observations
