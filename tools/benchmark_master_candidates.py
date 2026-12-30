@@ -35,13 +35,26 @@ def read_candidates():
 
 
 def _check_mix(pair, sample):
+    # This first archive contains only pairs with adaptive mid energy applied.
+    if any(sample[stage]["balanced_mid"] is not True for stage in ("original", "candidate")):
+        raise ValueError("Missing adaptive mid energy in the original stereo study")
+    return matched_mix(pair, sample)
+
+
+def matched_mix(pair, sample):
+    """Check all gates and require the same choice of adaptive mid energy.
+
+    balanced_mid records whether the optional treatment was applied.
+    The energy, handoff, impulse and vocal gates are independent of it.
+    """
     if (pair["signature"] != sample["signature"] or pair["model"] != sample["model"]
             or sample["backend"] != "cuda" or pair["sequence"] != sample["sequence"]
             or set(sample["readback"]) != {"a", "b"}
             or not set(sample["revisions"]) <= {"a", "b"} or not sample["revisions"]):
         raise ValueError("Different source transition")
     bef, aft = sample["original"], sample["candidate"]
-    if (bef["pcm"]["pcm"] != pair["pcm"] or bef["profile"] != aft["profile"]
+    if (type(bef["balanced_mid"]) is not bool or bef["balanced_mid"] is not aft["balanced_mid"]
+            or bef["pcm"]["pcm"] != pair["pcm"] or bef["profile"] != aft["profile"]
             or bef["beats"] != aft["beats"] or bef["sha"] == aft["sha"]
             or bef["pcm"]["pcm"] == aft["pcm"]["pcm"]):
         raise ValueError("The original decoded render or mix identity changed")
@@ -53,7 +66,7 @@ def _check_mix(pair, sample):
                 or not 0 <= pcm["peak"] < 2**31 or not 0 <= take["end_error"] < .000025
                 or not 0 < take["norm"] < math.inf or not 0 < take["peak"] < math.inf
                 or not 0 <= pcm["reduction"] < math.inf
-                or not all(take[k] is True for k in ("balanced_mid", "all_checks"))
+                or take["all_checks"] is not True
                 or not all(take[k]["passed"] is True for k in
                            ("energy", "physical_handoff", "voice_audit", "impulse"))):
             raise ValueError("Failed candidate render or handoff")
