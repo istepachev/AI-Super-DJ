@@ -196,6 +196,15 @@ def _proposal(source, deck, src, dst, rate, i, marks, hit, *, reserve):
     proof = _identity(source, deck, t, u, phase, hit, rate, marks)
     if proof is None:
         return None, "unverified_identity"
+    return _verified_patch(source, deck, src, dst, rate, i, marks, hit, proof, reserve=reserve)
+
+
+def _verified_patch(source, deck, src, dst, rate, i, marks, hit, proof, *, reserve,
+                    complete_core=False):
+    """Common join and preservation gates after the independent identity test."""
+    t, u = src[i], dst[i]
+    phase = int(hit["source_front"]-t)
+    delta = int(hit["offset"]-phase)
     # Reserve the complete 33 ms observation area around every neighbour
     # and keep candidate windows disjoint even for irregular tempo maps.
     pre, post = round(.055*rate), round(.078*rate)
@@ -215,7 +224,7 @@ def _proposal(source, deck, src, dst, rate, i, marks, hit, *, reserve):
     core = sorted({0, phase, *marks})
     raw, old = source[t-left:t+right], deck[u-left:u+right]
     expanded = False
-    for full in (False, True):
+    for full in ((True,) if complete_core else (False, True)):
         result, why = _patch(raw, old, left, core, rate, full_window=full)
         if result is None and why == "coherence" and not expanded:
             # At an unrequested, unprotected neighbour we may search
