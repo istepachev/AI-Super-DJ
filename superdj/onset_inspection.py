@@ -4,6 +4,7 @@ from __future__ import annotations
 from .onset_burst import noise_start
 from .onset_decay import decay_contact
 from .onset_empty import isolated_step
+from .onset_harmonic import harmonic_contact
 from .onset_noise_edge import noise_edge
 from .onset_precursor import burst_jump
 from .onset_spatial import spatial_sweep
@@ -34,6 +35,8 @@ def _observe(source, guide, width, prior, rate):
                 proposal = burst_jump(source, guide, width, prior, rate)
         if proposal is None:
             proposal = decay_contact(source, guide, width, prior, rate)
+        if proposal is None:
+            proposal = harmonic_contact(source, guide, width, prior, rate)
         if proposal is not None:
             observations.append(proposal)
     return observations
