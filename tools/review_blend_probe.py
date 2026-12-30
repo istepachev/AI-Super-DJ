@@ -8,6 +8,7 @@ from pathlib import Path
 import soundfile as sf
 
 from superdj import onset_foreground as screen
+from superdj import onset_middle
 from superdj import onset_review as checks
 from superdj import onset_route as route
 from superdj.resource_limits import limit_scope
@@ -26,7 +27,7 @@ def _check_plans(first, last):
             raise ValueError("Different source clocks, subdivisions or pins")
 
 
-def _probe(plan, paths, voices, retention):
+def _probe(plan, paths, voices, retention, middle_step=None):
     rows = dry.unpack(plan)
     rate = plan["rate"]
     count = plan["a"]["output_frames"][-1]
@@ -46,6 +47,12 @@ def _probe(plan, paths, voices, retention):
         layers = read_lossless(*voices, rate)[:2]
     provisional, summary = screen.probe(decks["a"], decks["b"], plan["a"]["output_frames"],
                                         rate, voices=layers, retention=retention)
+    if middle_step is not None:
+        del provisional
+        options = onset_middle.specimens(decks["a"], decks["b"], plan["a"]["output_frames"], rate)
+        provisional = next(y for k, y in options if k == middle_step)
+        options.close()
+        summary.update(middle_step=middle_step, balanced=bool(middle_step), forced=True)
     readings = {}
     for s, other in (("a", "b"), ("b", "a")):
         readings[s] = [
@@ -57,17 +64,23 @@ def _probe(plan, paths, voices, retention):
     return summary, readings
 
 
-def compare(first, last, files, *, required, voices=(None, None), retention=.68, detail=False):
+def compare(first, last, files, *, required, voices=(None, None), retention=.68,
+            middle_step=None, detail=False):
     """Use exactly the same observation clocks and checks on both versions."""
     _check_plans(first, last)
     if len(voices) != 2 or (voices[0] is None) != (voices[1] is None):
         raise ValueError("Provide both foreground pairs or neither")
+    if middle_step is not None:
+        if type(middle_step) is not int or middle_step not in range(9):
+            raise ValueError("Invalid middle step")
+        if any(value is not None for value in voices) or retention != .68:
+            raise ValueError("Test middle strength separately from foreground retention")
     if set(files) != {"a", "b"} or any(len(files[s]) != 3 for s in "ab"):
         raise ValueError("Need source, original and revised deck for both sides")
     stages = []
     for i, plan in enumerate((first, last)):
         paths = {s: (files[s][0], files[s][1+i]) for s in "ab"}
-        stages.append(_probe(plan, paths, voices[i], retention))
+        stages.append(_probe(plan, paths, voices[i], retention, middle_step))
     (old, before), (new, after) = stages
     clock = {s: dict(first[s], rate=first["rate"]) for s in "ab"}
     result = screen.compare(clock, before, after, required=required)
@@ -87,6 +100,8 @@ def run(argv=None):
                          metavar=("SOURCE", "ORIGINAL", "REVISED"))
         cli.add_argument("--require-"+s, type=int, nargs="+", default=[])
     cli.add_argument("--retention", type=float, default=.68)
+    cli.add_argument("--middle-step", type=int, choices=range(9),
+                     help="Force middle band strength k/8 on bare decks (sensitivity test)")
     cli.add_argument("--detail", action="store_true")
     args = cli.parse_args(argv)
     first, last = (json.loads(p.read_text("utf-8-sig")) for p in (args.before, args.after))
@@ -94,7 +109,8 @@ def run(argv=None):
         report = compare(first, last, dict(a=args.a, b=args.b),
                          required=dict(a=args.require_a, b=args.require_b),
                          voices=(args.before_voices, args.after_voices),
-                         retention=args.retention, detail=args.detail)
+                         retention=args.retention,
+                         middle_step=args.middle_step, detail=args.detail)
     print(json.dumps(report, allow_nan=False, sort_keys=True))
     return 0
 

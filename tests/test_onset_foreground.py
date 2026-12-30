@@ -62,7 +62,8 @@ def test_wrong_length_layer_or_shifted_anchors_are_rejected():
         cli.compare(plan, plan, {}, required={}, voices=(None, ("a", "b")))
 
 
-def test_blind_dry_inputs_predict_an_induced_delay(tmp_path):
+@pytest.mark.parametrize("strength", [None, 0, 4, 8])
+def test_blind_dry_inputs_predict_an_induced_delay(tmp_path, strength):
     rate, audio, first = scene()
     second = deepcopy(first)
     files = {}
@@ -72,7 +73,12 @@ def test_blind_dry_inputs_predict_an_induced_delay(tmp_path):
         for p, sample in zip(files[s], (x, x, revised)):
             sf.write(p, sample, rate, subtype="FLOAT")
         second[s]["deck_pcm"] = pcm_id(revised)
-    report = cli.compare(first, second, files, required=dict(a=[12], b=[]), detail=True)
+    report = cli.compare(first, second, files, required=dict(a=[12], b=[]), detail=True,
+                         middle_step=strength)
+    if strength is not None:
+        for item in (report["before"], report["after"]):
+            assert item["middle_step"] == strength and item["balanced"] == bool(strength)
+            assert item["forced"] and not item["foreground"]
     assert report["master_checked"] is report["playback_changed"] is report["cleared"] is False
     assert report["before"]["probe_pcm"] != report["after"]["probe_pcm"]
     assert {ob["link"] for ob in report["concerns"]} >= {"a.isolated", "a.edit", "pair.isolated"}
@@ -83,3 +89,12 @@ def test_blind_dry_inputs_predict_an_induced_delay(tmp_path):
         with pytest.raises(ValueError):
             screen.compare(clock, report["original"], report["proposed"],
                            required=dict(a=selection, b=[]))
+
+
+@pytest.mark.parametrize("level", [True, -1, 9, .25, "1"])
+def test_middle_step_requires_only_isolated_decks(level):
+    _, _, plan = scene()
+    with pytest.raises(ValueError, match="Invalid middle"):
+        cli.compare(plan, plan, {}, required={}, middle_step=level)
+    with pytest.raises(ValueError, match="separately"):
+        cli.compare(plan, plan, {}, required={}, middle_step=1, voices=(("a", "b"), ("c", "d")))
