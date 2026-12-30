@@ -120,3 +120,40 @@ def test_whole_deck_headroom_guard_after_local_acceptance(monkeypatch):
     assert report["refused"] == [[2, "deck_gain"]]
     assert report["attempted_db"] > .10 and report["db"] == 0.
     np.testing.assert_array_equal(args[1], out)
+
+
+@pytest.mark.parametrize("event", ["new", "rival", "neighbour"])
+def test_new_bright_contact_triggers_local_revert_and_fresh_full_check(monkeypatch, event):
+    x, y, cells, starts, targets, rate = example(140)
+    step = starts[1]
+    src = np.vstack([x, x])
+    deck = np.vstack([y, y])
+    grid = list(range(0, len(src)+1, step))
+    marks = cells + [(t+len(x), *row) for t, *row in cells]
+    seen = []
+
+    def competing(source, output, *args):
+        seen.append(output.copy())
+        values = [dict(offset=None) for _ in grid[1:-1]]
+        if not np.array_equal(output[step:3*step], deck[step:3*step]):
+            k = 2 if event == "neighbour" else 1
+            if event == "rival":
+                values[k]["competing_offset"] = 17
+            else:
+                values[k]["offset"] = 74
+        return values
+
+    monkeypatch.setattr(stage, "measure_deck_fronts", competing)
+    out, proof = stage.preview(src, deck, marks, grid, grid, rate, protected=[], contacts=[])
+    if event == "neighbour":
+        assert proof["refused"] == [[2, "changed_neighbour"], [6, "changed_neighbour"]]
+        assert not proof["changed"]
+        np.testing.assert_array_equal(out, deck)
+    else:
+        assert len(seen) == 3
+        assert [p["slot"] for p in proof["changed"]] == [6]
+        assert proof["refused"] == [[2, "new_contact"]]
+        assert proof["changed"][0]["after"] == [0, 0]
+        np.testing.assert_array_equal(out[:len(x)], deck[:len(x)])
+        np.testing.assert_array_equal(seen[-1], out)
+        assert not np.array_equal(out, deck)

@@ -173,13 +173,23 @@ def preview(source, deck, cells, source_frames, output_frames, rate, *, protecte
     # another decision, make another pass. Each retry removes a proposal.
     while report["changed"]:
         updated = measure_deck_fronts(source, output, src, dst, rate)
-        if any(a != b for a, b in zip(seen, updated, strict=True)
-               if a["offset"] is not None or "competing_offset" in a):
+        # A newly audible bright attack can be a different instrument. Do
+        # not mix it into the original denominator or discard unrelated
+        # work. Restore the implicated cells and repeat every guard.
+        changed = {i for i, (a, b) in enumerate(zip(seen, updated, strict=True), 1)
+                   if a != b and (a["offset"] is not None or b["offset"] is not None
+                                  or "competing_offset" in a or "competing_offset" in b)}
+        if changed:
+            slots = {entry["slot"] for entry in report["changed"]}
+            # An unexplained change outside the patches is a full veto.
+            reject = changed if changed <= slots else slots
             for entry in report["changed"]:
-                refuse(entry["slot"], "changed_neighbour")
-            output = deck.copy()
-            report["changed"] = []
-            break
+                if entry["slot"] in reject:
+                    lo, hi = entry["start"], entry["stop"]
+                    output[lo:hi] = deck[lo:hi]
+                    refuse(entry["slot"], "new_contact" if changed <= slots else "changed_neighbour")
+            report["changed"] = [v for v in report["changed"] if v["slot"] not in reject]
+            continue
         accepted = []
         for entry in report["changed"]:
             i = entry["slot"]
