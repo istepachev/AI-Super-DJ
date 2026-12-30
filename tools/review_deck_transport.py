@@ -48,8 +48,9 @@ def _clock(clock):
 def verify(source, deck, rate, clock, *, method="translate"):
     from superdj.attack_preservation import review_native, review_combined
     from superdj.attack_components import review_components
+    from superdj.attack_margin import review_margin
     engines = {"translate": review_transport, "native": review_native, "combined": review_combined,
-               "components": review_components}
+               "components": review_components, "margin": review_margin}
     if method not in engines:
         raise ValueError("Unsupported transport method")
     groups = _clock(clock)
@@ -121,7 +122,7 @@ def run(argv=None):
     parser.add_argument("--source", type=Path, required=True)
     parser.add_argument("--deck", type=Path, required=True)
     parser.add_argument("--clock", type=Path, required=True)
-    parser.add_argument("--method", choices=("translate", "native", "combined", "components"),
+    parser.add_argument("--method", choices=("translate", "native", "combined", "components", "margin"),
                         default="translate", help="Native preservation requires prepared unwarped stereo")
     parser.add_argument("--preview", type=Path, help="New FLOAT WAV under the working root")
     args = parser.parse_args(argv)
