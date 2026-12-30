@@ -95,6 +95,11 @@ def _estimate(x, at, rate, seed, order, pre, duration):
 def _measure(x, guide, half, prior, rate, shift):
     peaks = onset_spatial._scan(x, guide-half, guide+half+1, rate, shift)
     group = onset_spatial._group(peaks, rate)
+    return fit_group(x, guide, half, prior, rate, group, _VIEWS, "sweep_profile")
+
+
+def fit_group(x, guide, half, prior, rate, group, settings, method, *, rival=None):
+    """A scan is only a seed. Require the projected and stereo fits to agree."""
     if not group or group["rival"]*2 > group["score"]:
         return
     spec = onset_spatial._spectrum(x, group, rate)
@@ -109,7 +114,7 @@ def _measure(x, guide, half, prior, rate, shift):
             or prior is not None and abs(prior-first["frame"])*4000 <= rate):
         return
     views, times = [], []
-    for order, pre, duration in _VIEWS:
+    for order, pre, duration in settings:
         estimates = _estimate(x, at, rate, seed, order, pre, duration)
         if not estimates:
             return
@@ -127,22 +132,29 @@ def _measure(x, guide, half, prior, rate, shift):
     support = [v["fits"][-1][2] for v in views]
     if (max(trials)-min(trials))*4000 > rate or np.median(support) < 2 or max(support) < 4:
         return
-    return dict(method="sweep_profile", frame=sorted(times)[1], trials=trials, views=views,
+    if rival is not None and rival(x, guide, half, first["frame"], at, seed, rate):
+        return
+    return dict(method=method, frame=sorted(times)[1], trials=trials, views=views,
                 seed=group, projected=first, spectra=spec, advisory_only=True)
 
 
 def bass_contact(x, guide, width, prior, rate):
     """Require both energy scans and every amplitude and time fit to agree."""
+    return confirm(x, guide, width, prior, rate, _measure)
+
+
+def confirm(x, guide, width, prior, rate, locate):
+    """Re-estimate everything, including the winning seed, half a hop away."""
     cell = onset_profile.checked_cell(x, guide, width, prior, rate)
     if cell is None:
         return
     guide, half, prior, rate = cell
     try:
         with np.errstate(over="raise", divide="raise", invalid="raise"):
-            left = _measure(x, guide, half, prior, rate, 0)
+            left = locate(x, guide, half, prior, rate, 0)
             if not left:
                 return
-            right = _measure(x, guide, half, prior, rate, round(.000125*rate)//2)
+            right = locate(x, guide, half, prior, rate, round(.000125*rate)//2)
             if right:
                 trials = left["trials"]+right["trials"]
                 if (max(trials)-min(trials))*4000 <= rate:

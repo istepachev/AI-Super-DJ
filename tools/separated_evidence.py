@@ -31,7 +31,7 @@ def build_id():
         "ramp", "glide")]
     files += [f"superdj/onset_{name}.py" for name in (
         "burst", "inspection", "polarity", "timbre", "spatial", "sweep_model", "noise_edge", "step", "empty", "precursor",
-        "decay", "profile", "harmonic", "bass_profile", "broadband")]
+        "decay", "profile", "harmonic", "bass_profile", "broadband", "low_body")]
     files += [f"superdj/pulse_{name}.py" for name in (
         "candidates", "map", "delay", "joint", "native_edge", "spatial", "spectral")]
     files += ["superdj/audio.py", "superdj/review_events.py", "superdj/review_percussion.py",
