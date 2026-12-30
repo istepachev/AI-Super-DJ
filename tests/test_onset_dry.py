@@ -116,3 +116,20 @@ def test_one_missing_probe_means_unknown_never_accepted():
     changed[0] += .001
     with pytest.raises(ValueError, match="Wrong PCM"):
         dry.read_side(inputs["a"][0], changed, plan["a"], rows["a"], 48000)
+
+
+def test_all_early_positive_alerts_independently_recur_in_the_historical_master():
+    from tools import benchmark_dry_pairs as bench
+    score = bench.score(bench.baseline.read_bank(), details=True)
+    assert not score["cleared"]
+    assert score["totals"] == dict(transitions=82, lanes=164, all_slots=11040,
+                                   measured=5047, locked=40)
+    assert score["individual"] == dict(unconfirmed=5916, outside_clip=77, unknown=1630,
+                                       within_250us=2893, within_3ms=464, near_3ms=12, over_3ms=48)
+    assert score["pair"] == dict(unknown=707, within_250us=552, within_3ms=199,
+                                 near_3ms=15, over_3ms=14)
+    assert score["individual_final"]["over_3ms_over_3ms"] == 48
+    assert score["pair_final"]["over_3ms_over_3ms"] == 14
+    assert score["pair_final"]["near_3ms_unverified"] == 2
+    assert len(score["study"]) == 89
+    assert all(x["final"] == "over_3ms" for x in score["study"] if x["verdict"] == "over_3ms")

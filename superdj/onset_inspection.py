@@ -4,6 +4,7 @@ from __future__ import annotations
 from .onset_burst import noise_start
 from .onset_empty import isolated_step
 from .onset_noise_edge import noise_edge
+from .onset_precursor import burst_jump
 from .onset_spatial import spatial_sweep
 from .onset_step import bass_step
 from .onset_timbre import corner_contact
@@ -28,6 +29,8 @@ def _observe(source, guide, width, prior, rate):
                                     trials=proposal["trials"]+local["trials"])
         elif proposal is None:
             proposal = bass_step(source, guide, width, prior, rate)
+            if proposal is None:
+                proposal = burst_jump(source, guide, width, prior, rate)
         if proposal is not None:
             observations.append(proposal)
     return observations
