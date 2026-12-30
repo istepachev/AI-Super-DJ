@@ -11,6 +11,7 @@ from .onset_harmonic import harmonic_contact, resonance_contact
 from .onset_low_body import low_contact
 from .onset_noise_edge import noise_edge
 from .onset_precursor import burst_jump
+from .onset_projection import predicted_contact
 from .onset_spatial import spatial_sweep
 from .onset_step import bass_step
 from .onset_timbre import corner_contact
@@ -49,6 +50,8 @@ def _observe(source, guide, width, prior, rate):
             proposal = directional_burst(source, guide, width, prior, rate)
         if proposal is None:
             proposal = low_contact(source, guide, width, prior, rate)
+        if proposal is None:
+            proposal = predicted_contact(source, guide, width, prior, rate)
         if proposal is not None:
             observations.append(proposal)
     return observations

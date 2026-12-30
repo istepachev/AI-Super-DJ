@@ -24,7 +24,7 @@ from tools.benchmark_separated_onsets import RATE, fixture, pcm_digest, read_cas
 METHODS = frozenset({
     "predicted_corner", "tonal_corner", "noise_rise", "noise_edge", "isolated_step",
     "burst_jump", "bass_step", "spatial_sweep", "tonal_decay", "harmonic", "resonance",
-    "sweep_profile", "directional_burst", "low_body",
+    "sweep_profile", "directional_burst", "low_body", "predicted_bass",
 })
 # An old mark may legitimately leave the slot on translation. Record even
 # those refusals. Repeat the two widest interventions with a moving clock.

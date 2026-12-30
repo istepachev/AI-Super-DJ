@@ -98,7 +98,7 @@ def _measure(x, guide, half, prior, rate, shift):
     return fit_group(x, guide, half, prior, rate, group, _VIEWS, "sweep_profile")
 
 
-def fit_group(x, guide, half, prior, rate, group, settings, method, *, rival=None):
+def fit_group(x, guide, half, prior, rate, group, settings, method, *, rival=None, projections=None):
     """A scan is only a seed. Require the projected and stereo fits to agree."""
     if not group or group["rival"]*2 > group["score"]:
         return
@@ -107,12 +107,23 @@ def fit_group(x, guide, half, prior, rate, group, settings, method, *, rival=Non
             or min(v["increase"] for v in spec) < 2):
         return
     at = group["seed"]
-    first, seed = projected(x, at, group["axis"], spec[1]["hz"], rate)
-    if (not first["converged"] or first["sweep_hz"] < 15 or first["noise"] > .45
-            or first["sensitivity_ms"] > .125 or not first["condition"] <= 1.e13
-            or abs(first["frame"]-guide) > half
-            or prior is not None and abs(prior-first["frame"])*4000 <= rate):
-        return
+    if projections is None:
+        first, seed = projected(x, at, group["axis"], spec[1]["hz"], rate)
+        readings = [first]
+    else:
+        fitted = projections(x, at, group["axis"], spec[1]["hz"], rate)
+        if not fitted:
+            return
+        readings, seed = fitted
+        first = readings[-1]
+    for vote in readings:
+        if not np.isfinite([vote[k] for k in ("noise", "sweep_hz", "sensitivity_ms", "condition")]).all():
+            return
+        if (not vote["converged"] or vote["sweep_hz"] < 15 or vote["noise"] > .45
+                or vote["sensitivity_ms"] > .125 or not vote["condition"] <= 1.e13
+                or abs(vote["frame"]-guide) > half
+                or prior is not None and abs(prior-vote["frame"])*4000 <= rate):
+            return
     views, times = [], []
     for order, pre, duration in settings:
         estimates = _estimate(x, at, rate, seed, order, pre, duration)
@@ -120,6 +131,8 @@ def fit_group(x, guide, half, prior, rate, group, settings, method, *, rival=Non
             return
         frame, _, confidence, fraction, parameters, _ = estimates[-1]
         frequency, sweep, _, decay = parameters[:4]
+        if not np.isfinite([confidence, fraction, frequency, sweep, decay]).all():
+            return
         if (abs(frame-guide) > half or confidence < .5 or fraction < .015
                 or not .005 < decay < .24 or not 35 < (frequency+sweep)/_RAD < 320
                 or sweep/_RAD < 15 or prior is not None and abs(frame-prior)*4000 <= rate):
@@ -128,14 +141,17 @@ def fit_group(x, guide, half, prior, rate, group, settings, method, *, rival=Non
         if (max(times)-min(times))*4000 > rate or abs(frame-first["frame"])*4000 > rate:
             return
         views.append(dict(order=order, pre=pre, duration=duration, fits=estimates))
-    trials = times+[first["frame"]]
+    trials = times+[v["frame"] for v in readings]
     support = [v["fits"][-1][2] for v in views]
     if (max(trials)-min(trials))*4000 > rate or np.median(support) < 2 or max(support) < 4:
         return
     if rival is not None and rival(x, guide, half, first["frame"], at, seed, rate):
         return
-    return dict(method=method, frame=sorted(times)[1], trials=trials, views=views,
-                seed=group, projected=first, spectra=spec, advisory_only=True)
+    result = dict(method=method, frame=sorted(times)[1], trials=trials, views=views,
+                  seed=group, projected=first, spectra=spec, advisory_only=True)
+    if projections is not None:
+        result["projections"] = readings
+    return result
 
 
 def bass_contact(x, guide, width, prior, rate):

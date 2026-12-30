@@ -4,6 +4,7 @@ import pytest
 
 from superdj import onset_bass_profile as bass
 from superdj import onset_low_body as body
+from superdj import onset_projection as projected
 
 
 def low_oscillator(rate, offset=0, start=170., final=62., bend=99., attack=.00074,
@@ -133,3 +134,64 @@ def test_no_body_mark_on_bad_clocks_clipping_noise_or_continuous_signal():
         assert body.low_contact(signal, g, w, None, 48000) is None
     for where in (0, len(x)-1, -3, .5, False, None):
         assert body.low_contact(x, where, w, None, 48000) is None
+
+
+@pytest.mark.parametrize("rate", [32000, 44100, 48000, 88200, 96000])
+@pytest.mark.parametrize("offset", [-816, -24, 0, 24, 816])
+def test_predictive_projection_stays_on_the_native_time_axis(rate, offset):
+    x, g, w = low_oscillator(rate, offset=offset)
+    before = x.copy()
+    hit = projected.predicted_contact(x, g, w, None, rate)
+    assert hit["advisory_only"] and hit["method"] == "predicted_bass"
+    assert len(hit["trials"]) == 14
+    assert max(abs(t-g-offset) for t in hit["trials"]) <= 2
+    for scan in (hit, hit["alternative"]):
+        assert [v["order"] for v in scan["projections"]] == [1, 4, 12]
+        assert [v["order"] for v in scan["views"]] == [7, 12, 18, 24]
+    np.testing.assert_array_equal(x, before)
+
+
+def test_predictor_rejects_bad_signals_and_preserves_a_prior():
+    x, g, w = low_oscillator(48000)
+    assert projected.predicted_contact(x, g, w, g, 48000) is None
+    for values in (x*8., x[:, 0], np.zeros_like(x), np.full_like(x, np.nan),
+                   np.random.default_rng(16).normal(size=x.shape)*.02, None, x[::-1]):
+        assert projected.predicted_contact(values, g, w, None, 48000) is None
+    for values in (x[:, ::-1], -x, x*.5):
+        edge = projected.predicted_contact(values, g, w, g+400, 48000)
+        assert max(abs(t-g) for t in edge["trials"]) <= 2
+
+
+def test_disagreement_on_the_second_lattice_is_a_veto(monkeypatch):
+    x, g, w = low_oscillator(48000)
+    calls = []
+
+    def competing(pcm, guide, half, frame, at, params, rate):
+        calls.append(frame)
+        return len(calls) == 2
+
+    monkeypatch.setattr(body, "repeated_body", competing)
+    assert projected.predicted_contact(x, g, w, g-600, 48000) is None
+    assert len(calls) == 2
+
+
+@pytest.mark.parametrize("mode", ["precision", "support", "nan", "too_late"])
+def test_one_bad_projected_fit_is_enough_to_abstain(monkeypatch, mode):
+    x, g, w = low_oscillator(48000)
+    original = projected._causal_view
+
+    def corrupt(pcm, at, angle, hz, rate, order, pre, tail):
+        report, params = original(pcm, at, angle, hz, rate, order, pre, tail)
+        if order == 4:
+            if mode == "precision":
+                report["sensitivity_ms"] = .126
+            elif mode == "support":
+                report["fraction"] = .349
+            elif mode == "nan":
+                report["noise"] = float("nan")
+            else:
+                report["frame"] += 8
+        return report, params
+
+    monkeypatch.setattr(projected, "_causal_view", corrupt)
+    assert projected.predicted_contact(x, g, w, None, 48000) is None
