@@ -5,7 +5,7 @@ from .onset_bass_profile import bass_contact
 from .onset_burst import noise_start
 from .onset_decay import decay_contact
 from .onset_empty import isolated_step
-from .onset_harmonic import harmonic_contact
+from .onset_harmonic import harmonic_contact, resonance_contact
 from .onset_noise_edge import noise_edge
 from .onset_precursor import burst_jump
 from .onset_spatial import spatial_sweep
@@ -40,6 +40,8 @@ def _observe(source, guide, width, prior, rate):
             proposal = harmonic_contact(source, guide, width, prior, rate)
         if proposal is None:
             proposal = bass_contact(source, guide, width, prior, rate)
+        if proposal is None:
+            proposal = resonance_contact(source, guide, width, prior, rate)
         if proposal is not None:
             observations.append(proposal)
     return observations
@@ -59,6 +61,10 @@ def recheck_contact(source, guide, width, prior, rate):
     if (not trials or (max(trials)-min(trials))*4000 > rate or
             not all(2*abs(t-guide) < width for t in trials)):
         return
+    if methods == ["resonance"]:
+        lengths = [v["rise"] for group in (first, *additional) for v in group[0]["views"]]
+        if max(trials)-min(trials) > 1 or (max(lengths)-min(lengths))*8000 > rate:
+            return
     return dict(first[0], trials=trials, corroboration=first[1:], rechecks=additional,
                 shifts=[-step, step])
 

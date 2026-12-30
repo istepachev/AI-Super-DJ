@@ -106,3 +106,54 @@ def test_second_onset_is_not_hidden_by_frequency_suppression(offset):
     y = x+np.roll(x, offset, axis=0)
     assert harmonic._repeated(y, g, (w-1)//2, g, 870., 48000)
     assert harmonic.harmonic_contact(y, g, w, None, 48000) is None
+
+@pytest.mark.parametrize("rate", [32000, 44100, 48000, 88200, 96000])
+def test_long_stereo_predictors_preserve_the_integer_edge(rate):
+    x, centre, width = click(rate, rise=.000025)
+    original = x.copy()
+    hit = harmonic.resonance_contact(x, centre, width, None, rate)
+    assert hit["method"] == "resonance" and hit["advisory_only"]
+    assert hit["frame"] == centre
+    assert [v["order"] for v in hit["views"]] == [7, 11, 16, 24]
+    assert all(v["sharp"] >= 4 for v in hit["views"])
+    assert max(hit["trials"])-min(hit["trials"]) <= 1
+    np.testing.assert_array_equal(x, original)
+
+
+@pytest.mark.parametrize("shift", [-816, -24, 24, 816])
+def test_long_predictors_still_need_the_audio_to_move(shift):
+    x, frame, width = click(48000, rise=.000025, shift=shift)
+    contact = harmonic.resonance_contact
+    assert contact(x, frame-shift, width, None, 48000)["frame"] == frame
+    assert contact(x, frame-shift, width, frame, 48000) is None
+    assert contact(x+np.roll(x, 970, axis=0), frame-shift, width, None, 48000) is None
+
+
+@pytest.mark.parametrize("kind", ["early", "late", "ramp", "sharp", "outside", "rate"])
+def test_one_disagreement_disqualifies_long_predictors(kind, monkeypatch):
+    x, t, w = click(48000, rise=.000025)
+
+    def simulate(*args, order, **opts):
+        v = dict(frame=t, initial=t, rise=19, hz=870., decay=.08, quality=.4,
+                 fit=.26, coherence=.96, sharp=6.)
+        if order == 24:
+            v.update({"early": dict(initial=t-2), "late": dict(frame=t+2),
+                      "ramp": dict(rise=26), "sharp": dict(sharp=3.99),
+                      "outside": dict(frame=t+w//2), "rate": dict(hz=885.)}[kind])
+        return v
+
+    monkeypatch.setattr(onset_profile, "fit", simulate)
+    assert harmonic.resonance_contact(x, t, w, None, 48000) is None
+
+
+@pytest.mark.parametrize("time,length,ok", [(0, 6, True), (2, 0, False), (0, 7, False)])
+def test_all_shifted_placements_must_match_each_other(time, length, ok, monkeypatch):
+    def group(x, g, w, p, rate):
+        is_left = g < 6000
+        frame = 6200+(time if is_left else 0)
+        return [dict(method="resonance", frame=frame, trials=[frame]*8,
+                     views=[dict(rise=100+(length if is_left else 0))]*4)]
+
+    monkeypatch.setattr(onset_inspection, "_observe", group)
+    v = onset_inspection.recheck_contact(None, 6000, 5800, None, 48000)
+    assert (v is not None) == ok
