@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from .onset_burst import noise_start
+from .onset_noise_edge import noise_edge
 from .onset_spatial import spatial_sweep
 from .onset_timbre import corner_contact
 
@@ -10,7 +11,12 @@ def _observe(source, guide, width, prior, rate):
     tonal = corner_contact(source, guide, width, prior, rate, check_polarity=True)
     burst = noise_start(source, guide, width, prior, rate)
     sweep = spatial_sweep(source, guide, width, prior, rate)
-    return [v for v in (tonal, burst, sweep) if v is not None]
+    observations = [v for v in (tonal, burst, sweep) if v is not None]
+    if not observations:
+        proposal = noise_edge(source, guide, width, prior, rate)
+        if proposal is not None:
+            observations.append(proposal)
+    return observations
 
 
 def recheck_contact(source, guide, width, prior, rate):
