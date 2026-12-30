@@ -13,6 +13,7 @@ from numbers import Integral
 import numpy as np
 
 from .attack_bass import bass_slope
+from .attack_arbitration import conflict
 from .attack_curvature import pitched_corner
 from .attack_glide import glide
 from .attack_noise import noise_boundary
@@ -321,6 +322,10 @@ def audition(source, guides, rows, rate, *, drums=None):
         if not valid(i, t):
             continue
         cell = cells[i]
+        veto = conflict(source, rate, cell["original"], rows[i].get("reason"), proposal)
+        if veto:
+            cell.update(refused_proposal=proposal, stereo_veto=veto)
+            continue
         cell.update(status="source_only", first=t, proposal=proposal)
         if not independent:
             continue

@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[1]
 def build_id():
     """Fingerprint the listening pass, local separator and probe generator."""
     files = [f"superdj/attack_{name}.py" for name in (
-        "refinement", "secondary", "sweep", "tonal", "bass", "noise", "curvature",
+        "refinement", "arbitration", "secondary", "sweep", "tonal", "bass", "noise", "curvature",
         "ramp", "glide")]
     files += [f"superdj/pulse_{name}.py" for name in (
         "candidates", "map", "delay", "joint", "native_edge", "spatial", "spectral")]
