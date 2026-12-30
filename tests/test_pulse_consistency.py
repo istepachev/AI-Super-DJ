@@ -175,3 +175,100 @@ def test_cli_rechecks_file_and_each_decoded_context(monkeypatch):
     inputs[1]["contexts"][-1]["source_pcm_sha256"] = "0"*64
     with pytest.raises(ValueError, match="different stereo excerpt"):
         review_request(spec)
+
+
+def _controlled_overlap():
+    import numpy as np
+    from superdj.onset_windows import layer_checks
+    from tools.review_source_pulses import _digest
+
+    data = np.zeros((240000, 2), dtype="f4")
+    data[72010:72530] = np.random.default_rng(128).normal(0, .1, (520, 2))
+    drums = data*.76 + np.random.default_rng(145).normal(0, .0006, data.shape).astype("f")
+    inputs = [_window(0), _window(1, (80,))]
+    c = inputs[0]["contexts"][0]
+    x, y = [z[c["start"]:c["stop"]] for z in (data, drums)]
+    c.update(source_pcm_sha256=_digest(x), drums_pcm_sha256=_digest(y))
+    inputs[0]["attack_support"] = layer_checks(x, y, c, 48000)
+    return data, inputs
+
+
+def test_displaced_layer_support_never_overrides_an_observed_disagreement():
+    from superdj import attack_consistency as ac, onset_windows as ow
+    from superdj.pulse_recheck import remeasure
+
+    data, inputs = _controlled_overlap()
+    saved = copy.deepcopy(inputs)
+    first = inputs[0]["attack_support"]["items"][4]
+    assert first[:3] == [4, "primary", 72010]
+    assert first[3]["rejected_shifts"] == [-816, 816, -24, 24]
+
+    def check():
+        return ow.cross_check(inputs, recheck=lambda t: remeasure(data, t, 48000),
+                              probe=lambda t: ac.measure(data, t, 48000))
+
+    result = check()
+    assert saved == inputs
+    cell = result["cells"][0]
+    assert cell["including_other"]["status"] == "disagreement"
+    assert cell["attack_consistency"]["frame"] == 72010
+    assert cell["attack_consistency"]["status"] == "controlled"
+    assert cell["attack_consistency"]["checked"] == [0]
+    assert all(len(trials) == 5 for _, trials in cell["attack_consistency"]["trials"])
+    assert result["displacement_review"]["total"] == 12
+    assert not result["displacement_review"]["playback_changed"]
+    first[3] = None
+    assert check()["cells"][0]["attack_consistency"]["status"] == "stereo_only"
+    inputs[1]["contexts"][2]["rows"][0]["manual"] = True
+    protected = check()["cells"][0]
+    assert protected["including_other"]["status"] == "protected"
+    assert "attack_consistency" not in protected
+
+
+@pytest.mark.parametrize("change", ["frame", "role", "layer", "crop", "lag", "shift",
+                                    "identical", "doubled", "lost", "broadband", "modes"])
+def test_displacement_challenge_is_bound_to_the_actual_candidate_and_crop(change):
+    from superdj.onset_windows import _tested
+    _, inputs = _controlled_overlap()
+    record = inputs[0]
+    saved = record["attack_support"]
+    item = saved["items"][4]
+    if change == "frame":
+        item[2] += 1
+    elif change == "role":
+        item[1] = "secondary"
+    elif change == "layer":
+        saved["drums_pcm_sha256"] = "0"*64
+    elif change == "crop":
+        saved["start"] += 1
+    elif change == "identical":
+        saved["drums_pcm_sha256"] = record["contexts"][0]["drums_pcm_sha256"] = saved["source_pcm_sha256"]
+    elif change == "lag":
+        item[3]["matches"]["raw"]["lag_samples"][2] = 5
+    elif change == "modes":
+        del item[3]["matches"]["raw"]
+    elif change == "broadband":
+        item[3]["broadband_delay"]["matches"][0]["lag"] = 7
+    elif change == "doubled":
+        saved["items"].append(item)
+    elif change == "lost":
+        saved["items"].pop()
+    else:
+        item[3]["rejected_shifts"].pop()
+    with pytest.raises(ValueError):
+        _tested(record, 48000)
+
+
+@pytest.mark.parametrize("gain", [0., 1., -.83, .67])
+def test_copied_stereo_is_no_drum_control(gain):
+    from superdj.onset_windows import layer_checks
+    from tools.review_source_pulses import _digest
+
+    data, records = _controlled_overlap()
+    c = records[0]["contexts"][0]
+    x = data[c["start"]:c["stop"]]
+    y = gain*x
+    c["drums_pcm_sha256"] = _digest(y)
+    assert all(row[3] is None for row in layer_checks(x, y, c, 48000)["items"])
+    with pytest.raises(ValueError, match="Changed stereo"):
+        layer_checks(x, y+.1, c, 48000)
