@@ -9,7 +9,8 @@ outgoing (tail), incoming (head) and a shared target_quarter_frames array.
 Set coverage_only=true on the root request to prioritize inspection before
 source separation. This mode returns no measured grid or timing clearance.
 Set attack_review=true on each source for extra stereo and shifted-guide
-measurements. These are inspection times, separate from the primary clock.
+measurements. Fading repeats are reported separately for the first crop.
+These are inspection times, separate from the primary clock.
 """
 from __future__ import annotations
 
@@ -349,6 +350,9 @@ def review(spec, *, devices=(), separate=None, _patches=None, _bass=None):
         if inspect_attacks:
             from superdj.attack_review import inspect_crop
             from superdj.attack_witness import inspect_layers
+            if not passes:
+                from superdj.attack_echo import first_crop
+                clock_detail["fading_repeats"] = first_crop(x, ticks-start, rows, rate, start)
             instrument_crops.append(inspect_layers(x, y, ticks-start, rows, rate, origin=start))
             attack_crops.append(inspect_crop(x, y, ticks-start, rows, rate, origin=start,
                                               beats_per_bar=meter))

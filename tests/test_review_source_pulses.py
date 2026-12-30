@@ -30,8 +30,12 @@ def test_native_region_and_layer_are_bound_to_files(tmp_path):
     report=json.loads(json.dumps(review(spec),default=_native,allow_nan=False))
     assert "attack_review" not in report
     assert "control_preview" not in report
+    assert "fading_repeats" not in report
     checked = review({**spec, "attack_review": True})
     assert "layer_audit" not in report
+    assert checked["fading_repeats"]["advisory_only"]
+    assert checked["fading_repeats"]["start"] == report["contexts"][0]["start"]
+    assert not checked["fading_repeats"]["details"]
     assert checked["layer_audit"]["advisory_only"]
     assert checked["layer_audit"]["contexts"]
     assert all(v["frame"] is None for v in checked["layer_audit"]["measurements"])
