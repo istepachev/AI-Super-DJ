@@ -134,6 +134,8 @@ def plan(args, records=None, *, route=None, section_ranges=None):
         try:
             result = arrange_sync(result, records, zhilin=preferences['style'] == 'zhilin', ffmpeg=getattr(args, 'ffmpeg', None),
                 **({'prefer_native_fronts': True} if getattr(args, 'rolling_storage', False) else {}),
+                **({'minimum_play_seconds': args._programme_chapter_floor}
+                   if route and hasattr(args, '_programme_chapter_floor') else {}),
                 **({'section_ranges': section_ranges} if section_ranges is not None else {}),
                 **({'sample_rate':args.sample_rate} if route and getattr(args,'sample_rate',None) else {}),
                 **{k:playback[k] for k in ['target_play_seconds','maximum_play_seconds','allow_long_play']})
@@ -146,7 +148,11 @@ def plan(args, records=None, *, route=None, section_ranges=None):
         # Programme metadata proposals still pass the same stock gate before
         # rendering; keep their rejected prediction for the outer pacing search.
         result['playtime_audit'] = audit_playtime(result,records,require=not bool(route))
-    write_json(Path(args.work) / "plan.json", result)
+    # The automatic programme writes its full approved route immediately
+    # before audio preparation. Rejected proposals retain the compact
+    # ordered chapter audit and physical identity in the recovery journal.
+    if not getattr(args, "_defer_programme_plan_write", False):
+        write_json(Path(args.work) / "plan.json", result)
     sync_count = sum(edge.get('transition_policy') == 'sync' for edge in result['edges'])
     print(f"Planned {len(result['order'])} tracks; {sync_count} shared-phase SYNC transitions; {result['method']}", flush=True)
     return result
@@ -719,6 +725,7 @@ def _main(argv=None):
     mp.add_argument('--require-unused-sources', action='store_true',
                     help='Check a selected list against completed sets on admission and before publishing')
     mp.add_argument("--keep-order", action="store_true", help="Keep supplied file order")
+    mp.add_argument("--programme-manifest", help="Use a preselected automatic programme for the supplied audio files")
     mp.add_argument("--output")
     mp.add_argument("--name")
     mp.add_argument("--work", help=argparse.SUPPRESS)

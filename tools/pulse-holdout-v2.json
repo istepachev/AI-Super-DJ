@@ -1,0 +1,452 @@
+[
+  {
+    "id": "new-music-00",
+    "sha256": "7438b3cdfba19b723d70e24214300953eaedee21e373e5af67efc95fc1354b04",
+    "start": 1872000,
+    "config": {
+      "seed": 22032731,
+      "meter": 3,
+      "noise": 0.024,
+      "amplitude": 0.24
+    }
+  },
+  {
+    "id": "new-music-01",
+    "sha256": "c218aa89ff826a7b2ac06a43649fdf8006893ac7e7f3bc44d507786fcb84dcaf",
+    "start": 3168000,
+    "config": {
+      "seed": 22040664,
+      "meter": 4,
+      "noise": 0.036,
+      "amplitude": 0.24
+    }
+  },
+  {
+    "id": "new-music-02",
+    "sha256": "0f51fb23811bce33ece3403a0f6153db582949507ea4c484a0f6aab3c7c129ec",
+    "start": 2640000,
+    "config": {
+      "seed": 22048597,
+      "meter": 3,
+      "noise": 0.018,
+      "amplitude": 0.24
+    }
+  },
+  {
+    "id": "new-music-03",
+    "sha256": "cec4f7fee096710974cfe9101012935fa80071a03d8d7fc44b0cb7e137e17d8e",
+    "start": 3648000,
+    "config": {
+      "seed": 22056530,
+      "meter": 4,
+      "noise": 0.024,
+      "amplitude": 0.24
+    }
+  },
+  {
+    "id": "new-music-04",
+    "sha256": "86aa7801f120ada44cca00b15da23b9be9069c7b79bd8bc16f104e4f9aa062de",
+    "start": 4224000,
+    "config": {
+      "seed": 22064463,
+      "meter": 3,
+      "noise": 0.036,
+      "amplitude": 0.24
+    }
+  },
+  {
+    "id": "new-music-05",
+    "sha256": "2efdb6059d5e98e2e40ffbdf4483a1dca48e74506c4a3af9fefc9bae4b810cb6",
+    "start": 1440000,
+    "config": {
+      "seed": 22072396,
+      "meter": 4,
+      "noise": 0.018,
+      "amplitude": 0.24
+    }
+  },
+  {
+    "id": "new-music-06",
+    "sha256": "eb7dfdd92babff4b9e84d853fe9b36c388d9766aaf6984cc780911193cdc2ce3",
+    "start": 2160000,
+    "config": {
+      "seed": 22080329,
+      "meter": 3,
+      "noise": 0.024,
+      "amplitude": 0.24
+    }
+  },
+  {
+    "id": "new-music-07",
+    "sha256": "eaa9d89e6d950c148e11084892c1c5519e862926ac4c165855f59c6fb0cdf76e",
+    "start": 2640000,
+    "config": {
+      "seed": 22088262,
+      "meter": 4,
+      "noise": 0.036,
+      "amplitude": 0.24
+    }
+  },
+  {
+    "id": "new-music-08",
+    "sha256": "ec1db07a78ce524e85b00d95471e9f8464cd6137fe77b0ee59e27dfe7d3f4261",
+    "start": 4656000,
+    "config": {
+      "seed": 22096195,
+      "meter": 3,
+      "noise": 0.018,
+      "amplitude": 0.24
+    }
+  },
+  {
+    "id": "new-music-09",
+    "sha256": "749e343fc982d95d81a5c56f0203f1ed0901ae9ddd690aed3308270f31aeb6cf",
+    "start": 4656000,
+    "config": {
+      "seed": 22104128,
+      "meter": 4,
+      "noise": 0.024,
+      "amplitude": 0.24
+    }
+  },
+  {
+    "id": "new-music-10",
+    "sha256": "bf1aa88cb03570df58ba600d8eb73e268dc30e493dc8487875f791bd8172587d",
+    "start": 1056000,
+    "config": {
+      "seed": 22112061,
+      "meter": 3,
+      "noise": 0.036,
+      "amplitude": 0.24
+    }
+  },
+  {
+    "id": "new-music-11",
+    "sha256": "2d0ff4ae3ab5f8ddf985428dc4caef2ce0a967ad90e19fa9671578e9747f591a",
+    "start": 2592000,
+    "config": {
+      "seed": 22119994,
+      "meter": 4,
+      "noise": 0.018,
+      "amplitude": 0.24
+    }
+  },
+  {
+    "id": "new-music-12",
+    "sha256": "df90d409564e257aa3a10756f7cf85edee6a75ddf8f2731cc88748b70229b408",
+    "start": 4560000,
+    "config": {
+      "seed": 22127927,
+      "meter": 3,
+      "noise": 0.024,
+      "amplitude": 0.24
+    }
+  },
+  {
+    "id": "new-music-13",
+    "sha256": "ef69f5d5ab4f2ad7af48ae4ea86143590da25e0c93ec2c8b72e1f60124f8816e",
+    "start": 4128000,
+    "config": {
+      "seed": 22135860,
+      "meter": 4,
+      "noise": 0.036,
+      "amplitude": 0.24
+    }
+  },
+  {
+    "id": "new-music-14",
+    "sha256": "ae0fc43e11a29b4186396c99659c9794509c53bfc3de358127eb7342b476a2ad",
+    "start": 4224000,
+    "config": {
+      "seed": 22143793,
+      "meter": 3,
+      "noise": 0.018,
+      "amplitude": 0.24
+    }
+  },
+  {
+    "id": "new-music-15",
+    "sha256": "f395720f7d6dd71a160fd494d95e2f64617fef5d803b231a9d443e7673ddb025",
+    "start": 1392000,
+    "config": {
+      "seed": 22151726,
+      "meter": 4,
+      "noise": 0.024,
+      "amplitude": 0.24
+    }
+  },
+  {
+    "id": "new-music-16",
+    "sha256": "5d480fec74b6bc723e7a3005302717072155385225b19b1e87e498719952d744",
+    "start": 2064000,
+    "config": {
+      "seed": 22159659,
+      "meter": 3,
+      "noise": 0.036,
+      "amplitude": 0.24
+    }
+  },
+  {
+    "id": "new-music-17",
+    "sha256": "dbca3f4e1c84126ce351174beb59e78fdcec559d30a311863a98e914c25d261f",
+    "start": 6768000,
+    "config": {
+      "seed": 22167592,
+      "meter": 4,
+      "noise": 0.018,
+      "amplitude": 0.24
+    }
+  },
+  {
+    "id": "new-music-18",
+    "sha256": "694bcb945270be138a22af017f2af5f647dec1a14ba87b6b8c3be1747aeb62e2",
+    "start": 4368000,
+    "config": {
+      "seed": 22175525,
+      "meter": 3,
+      "noise": 0.024,
+      "amplitude": 0.24
+    }
+  },
+  {
+    "id": "new-music-19",
+    "sha256": "3628d4b021a78ac93e624d47a6be8621ae1720360422c2c83dabdfe1bb2e31ab",
+    "start": 3984000,
+    "config": {
+      "seed": 22183458,
+      "meter": 4,
+      "noise": 0.036,
+      "amplitude": 0.24
+    }
+  },
+  {
+    "id": "new-music-20",
+    "sha256": "620700ba299abd7503186fe1d45f4b50c868597ad68faa32bca5281b8a221b15",
+    "start": 1536000,
+    "config": {
+      "seed": 22191391,
+      "meter": 3,
+      "noise": 0.018,
+      "amplitude": 0.24
+    }
+  },
+  {
+    "id": "new-music-21",
+    "sha256": "140bea1fc3dbf27ab584307d15a537021707724bba01c10d0b43e9355c408781",
+    "start": 3456000,
+    "config": {
+      "seed": 22199324,
+      "meter": 4,
+      "noise": 0.024,
+      "amplitude": 0.24
+    }
+  },
+  {
+    "id": "new-music-22",
+    "sha256": "8c446633edd74bbceec6dcbd0cd928c4b7a699415d6288a8276c48d43064b012",
+    "start": 3888000,
+    "config": {
+      "seed": 22207257,
+      "meter": 3,
+      "noise": 0.036,
+      "amplitude": 0.24
+    }
+  },
+  {
+    "id": "new-music-23",
+    "sha256": "54f85d06eee8394457fa5f14f559dc85b2b07d6f469eb093b90d7b614a716206",
+    "start": 3696000,
+    "config": {
+      "seed": 22215190,
+      "meter": 4,
+      "noise": 0.018,
+      "amplitude": 0.24
+    }
+  },
+  {
+    "id": "new-music-24",
+    "sha256": "96ec72a414ad6cd68b9f39e8049cfb38e73ecd0af502e0baa7e8d1bc6ddd9e27",
+    "start": 7296000,
+    "config": {
+      "seed": 22223123,
+      "meter": 3,
+      "noise": 0.024,
+      "amplitude": 0.24
+    }
+  },
+  {
+    "id": "new-music-25",
+    "sha256": "931f380563bcaa0e6c86a10aa94d3920da6f9d5d433545e264af7424c899daad",
+    "start": 1920000,
+    "config": {
+      "seed": 22231056,
+      "meter": 4,
+      "noise": 0.036,
+      "amplitude": 0.24
+    }
+  },
+  {
+    "id": "new-music-26",
+    "sha256": "54406fc93b11f570e543b1d596e3bd59908d8167e76c48d789e44c3a58d8216f",
+    "start": 2352000,
+    "config": {
+      "seed": 22238989,
+      "meter": 3,
+      "noise": 0.018,
+      "amplitude": 0.24
+    }
+  },
+  {
+    "id": "new-music-27",
+    "sha256": "e3a4109287d4a8c0148221db4f449ab4a7b70cb517fd2eb260ea822eef9163d1",
+    "start": 4848000,
+    "config": {
+      "seed": 22246922,
+      "meter": 4,
+      "noise": 0.024,
+      "amplitude": 0.24
+    }
+  },
+  {
+    "id": "new-music-28",
+    "sha256": "e04500c86a0f9da38b2f638cbabbfc1810844f6cdeef49f7fa64ec897804dd40",
+    "start": 4560000,
+    "config": {
+      "seed": 22254855,
+      "meter": 3,
+      "noise": 0.036,
+      "amplitude": 0.24
+    }
+  },
+  {
+    "id": "new-music-29",
+    "sha256": "7c7b04679cd8b9f52d91773530c0ac2b2d0ba4e494ac8e81ff3fb705a2d64204",
+    "start": 4512000,
+    "config": {
+      "seed": 22262788,
+      "meter": 4,
+      "noise": 0.018,
+      "amplitude": 0.24
+    }
+  },
+  {
+    "id": "new-tones-00",
+    "config": {
+      "seed": 25440001,
+      "meter": 3,
+      "mode": 0,
+      "rate": 48000,
+      "step": 0.093
+    }
+  },
+  {
+    "id": "new-tones-01",
+    "config": {
+      "seed": 25444230,
+      "meter": 4,
+      "mode": 0,
+      "rate": 48000,
+      "step": 0.093
+    }
+  },
+  {
+    "id": "new-tones-02",
+    "config": {
+      "seed": 25448459,
+      "meter": 3,
+      "mode": 0,
+      "rate": 48000,
+      "step": 0.138
+    }
+  },
+  {
+    "id": "new-tones-03",
+    "config": {
+      "seed": 25452688,
+      "meter": 4,
+      "mode": 0,
+      "rate": 48000,
+      "step": 0.138
+    }
+  },
+  {
+    "id": "new-tones-04",
+    "config": {
+      "seed": 25456917,
+      "meter": 3,
+      "mode": 1,
+      "rate": 48000,
+      "step": 0.119
+    }
+  },
+  {
+    "id": "new-tones-05",
+    "config": {
+      "seed": 25461146,
+      "meter": 4,
+      "mode": 1,
+      "rate": 48000,
+      "step": 0.119
+    }
+  },
+  {
+    "id": "new-tones-06",
+    "config": {
+      "seed": 25465375,
+      "meter": 3,
+      "mode": 1,
+      "rate": 48000,
+      "step": 0.149
+    }
+  },
+  {
+    "id": "new-tones-07",
+    "config": {
+      "seed": 25469604,
+      "meter": 4,
+      "mode": 1,
+      "rate": 48000,
+      "step": 0.149
+    }
+  },
+  {
+    "id": "new-tones-08",
+    "config": {
+      "seed": 25473833,
+      "meter": 3,
+      "mode": 2,
+      "rate": 48000,
+      "step": 0.093
+    }
+  },
+  {
+    "id": "new-tones-09",
+    "config": {
+      "seed": 25478062,
+      "meter": 4,
+      "mode": 2,
+      "rate": 48000,
+      "step": 0.093
+    }
+  },
+  {
+    "id": "new-tones-10",
+    "config": {
+      "seed": 25482291,
+      "meter": 3,
+      "mode": 2,
+      "rate": 48000,
+      "step": 0.138
+    }
+  },
+  {
+    "id": "new-tones-11",
+    "config": {
+      "seed": 25486520,
+      "meter": 4,
+      "mode": 2,
+      "rate": 48000,
+      "step": 0.138
+    }
+  }
+]

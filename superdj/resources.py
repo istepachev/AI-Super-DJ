@@ -11,6 +11,18 @@ import sys
 
 GIB = 1024**3
 _AUTO=object()
+_ROLLING_DECK_COPIES = 14
+
+
+def rolling_deck_floor(duration, rate):
+    """Lower bound for one source in any multi-track rolling render.
+
+    Every other track and the programme can only increase the full estimate.
+    No judgement about musical compatibility is made here.
+    """
+    if not math.isfinite(duration) or duration <= 0 or not 0 < rate <= 768000:
+        raise ValueError('Invalid native duration or rate')
+    return math.ceil(_ROLLING_DECK_COPIES * (duration * max(rate, 44100) * 8))
 
 
 def total_memory():
@@ -167,7 +179,7 @@ def admit_master(frames, sample_rate, channels=2, *, memory=None, check_storage=
 
 def preflight(files, *, output, scratch=None, cache=None, jobs=None, cpu_jobs=None, devices=(), ffprobe='ffprobe',
               sample_rate=44100, target_play_seconds=240., machine=None, probe=None, disk=None,
-              rolling_storage=False):
+              rolling_storage=False, programme_max_seconds=None):
     files = list(files)
     machine = hardware() if machine is None else machine
     disk = disk or _disk
@@ -182,6 +194,12 @@ def preflight(files, *, output, scratch=None, cache=None, jobs=None, cpu_jobs=No
         raise ValueError('Cannot estimate resources for invalid audio duration/rate')
     rate = max(sample_rate, max(row[1] for row in rows))
     seconds = sum(min(duration, target_play_seconds) for duration, _ in rows) if len(rows)>1 else rows[0][0]
+    if rolling_storage and programme_max_seconds is not None:
+        # Candidate reserves affect the largest live deck, but the verified
+        # programme duration bounds the accumulated premix.
+        if not math.isfinite(programme_max_seconds) or programme_max_seconds <= 0:
+            raise ValueError('Programme duration limit must be finite and positive')
+        seconds = min(seconds, programme_max_seconds)
     source_pcm = sum(duration*rate*2*4 for duration, _ in rows)
     rendered_pcm = seconds*rate*2*4
     legacy_master_peak = int(rendered_pcm*13 + GIB)
@@ -239,7 +257,7 @@ def preflight(files, *, output, scratch=None, cache=None, jobs=None, cpu_jobs=No
         # one pair of stems alongside the decoder and the live deck workspace.
         # The verified FLAC can be promoted directly after its PCM readback.
         analysis_peak = 6 * selected * largest_pcm
-        render_peak = rendered_pcm + 14 * largest_pcm
+        render_peak = rendered_pcm + _ROLLING_DECK_COPIES * largest_pcm
         master_peak_bytes = rendered_pcm * 1.9 + 16 * 1024**2
         estimate = math.ceil(max(analysis_peak, render_peak, master_peak_bytes))
     if active is not None and estimate > active.work_budget.maximum:
@@ -269,6 +287,7 @@ def preflight(files, *, output, scratch=None, cache=None, jobs=None, cpu_jobs=No
             'source_probes': [{'path':str(path),'duration_seconds':duration,'sample_rate':rate}
                               for path,(duration,rate) in zip(files,rows)],
             'estimated_master_peak_bytes': master_peak, 'estimated_task_peak_bytes': task_peak,
+            'estimated_working_peak_bytes': estimate,
             'estimated_legacy_master_peak_bytes':legacy_master_peak,
             'master_mode':'bounded' if master_bounded else 'upstream',
             'memory_pressure_expected': memory is not None and master_peak+reserve>memory,

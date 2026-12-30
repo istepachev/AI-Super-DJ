@@ -28,6 +28,17 @@ def test_native_region_and_layer_are_bound_to_files(tmp_path):
               drums_sha256=content_hash(stem),quarter_frames=grid.tolist(),
               role="head",beats_per_bar=3,rate=rate)
     report=json.loads(json.dumps(review(spec),default=_native,allow_nan=False))
+    assert "attack_review" not in report
+    checked = review({**spec, "attack_review": True})
+    assert "layer_audit" not in report
+    assert checked["layer_audit"]["advisory_only"]
+    assert checked["layer_audit"]["contexts"]
+    assert all(v["frame"] is None for v in checked["layer_audit"]["measurements"])
+    assert checked["attack_review"]["advisory_only"]
+    assert checked["attack_review"]["per_subdivision"] == [0]*4
+    assert checked["points"] == report["points"]
+    assert checked["metrics"] == report["metrics"]
+    assert checked["spacing"] == report["spacing"]
     assert report["sharp_timing"] is None
     assert report["consensus"] is None and report["relative_timing"] is None
     assert review({**spec, "relative_review":True})["relative_timing"]["status"]=="insufficient_contexts"
@@ -36,7 +47,8 @@ def test_native_region_and_layer_are_bound_to_files(tmp_path):
     assert report["metrics"]["missing_quarters"]==[3]
     assert [r["frame"] for r in report["points"] if r["frame"] is not None]==measured
     assert report["points"][0]["offset_us"]==-3125
-    for patch in (dict(sharp_review=1),dict(relative_review=1),dict(drums=src),dict(source_sha256="wrong"),
+    for patch in (dict(attack_review=1), dict(attack_review=True, coverage_only=True),
+                  dict(sharp_review=1),dict(relative_review=1),dict(drums=src),dict(source_sha256="wrong"),
                   dict(rate=48000),dict(drums_sha256="wrong")):
         with pytest.raises(ValueError):
             review({**spec,**patch})

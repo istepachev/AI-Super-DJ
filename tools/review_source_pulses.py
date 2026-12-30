@@ -8,6 +8,8 @@ the supplied source grid as a hypothetical target. For a pair specify only
 outgoing (tail), incoming (head) and a shared target_quarter_frames array.
 Set coverage_only=true on the root request to prioritize inspection before
 source separation. This mode returns no measured grid or timing clearance.
+Set attack_review=true on each source for extra stereo and shifted-guide
+measurements. These are inspection times, separate from the primary clock.
 """
 from __future__ import annotations
 
@@ -53,6 +55,10 @@ def review(spec, *, devices=(), separate=None, _patches=None, _bass=None):
     preview = spec.get("coverage_only", False)
     if type(preview) is not bool:
         raise ValueError("coverage_only must be a boolean")
+    inspect_attacks = spec.get("attack_review", False)
+    if type(inspect_attacks) is not bool or (inspect_attacks and preview):
+        raise ValueError("attack_review requires a full review")
+    attack_crops, instrument_crops = [], []
     changes = spec.get("repeated_changes", False)
     if type(changes) is not bool:
         raise ValueError("repeated_changes must be a boolean")
@@ -188,12 +194,18 @@ def review(spec, *, devices=(), separate=None, _patches=None, _bass=None):
     if local_check:
         from superdj.pulse_rises import local_rises
         # Include all donor positions relative to the widest search.
-        margin = round((.35 if verify_rises else .20)*rate)
+        detailed = inspect_attacks and verify_rises
+        margin = round((.46 if detailed else .35 if verify_rises else .20)*rate)
         left = max(0, int(ticks[0])-margin)
         right = min(total, int(ticks[-1])+margin)
+        stereo_rises = load(path, left, right, total)
         clock_detail["local_rises"] = local_rises(
-            load(path, left, right, total), ticks-left, rate, origin=left,
-            verify=verify_rises)
+            stereo_rises, ticks-left, rate, origin=left, verify=verify_rises)
+        if detailed:
+            from superdj.attack_rises import audit_rises
+            clock_detail["rise_audit"] = audit_rises(
+                stereo_rises, ticks-left, rate, clock_detail["local_rises"], origin=left)
+        del stereo_rises
         if content_hash(path) != sha:
             raise ValueError("Source changed during local rise search")
     if spacing_check:
@@ -202,9 +214,17 @@ def review(spec, *, devices=(), separate=None, _patches=None, _bass=None):
         margin = round(.110*rate)+round(.095*rate)+1
         left = max(0, int(q[0])-margin)
         right = min(total, int(q[-2])+margin)
+        stereo_spacing = load(path, left, right, total)
         clock_detail["repeated_spacing"] = repeated_spacing(
-            load(path, left, right, total), ticks[::4]-left, rate,
-            beats_per_bar=meter)
+            stereo_spacing, ticks[::4]-left, rate, beats_per_bar=meter)
+        if inspect_attacks:
+            from superdj.attack_intervals import interval_review
+            from superdj.attack_recurrence import repeated_phase
+            clock_detail["interval_review"] = interval_review(
+                stereo_spacing, ticks[::4]-left, rate, beats_per_bar=meter)
+            clock_detail["recurring_phase"] = repeated_phase(
+                stereo_spacing, ticks[::4]-left, rate, beats_per_bar=meter, verify=True)
+        del stereo_spacing
         if content_hash(path) != sha:
             raise ValueError("Source changed during spacing search")
     if texture is not None:
@@ -326,6 +346,12 @@ def review(spec, *, devices=(), separate=None, _patches=None, _bass=None):
             y = load(stem,start,stop,total) if stem else separate(x,devices)
         t2=time.perf_counter()
         rows = analyze_percussion(x,y,ticks-start,rate,beats_per_bar=meter)
+        if inspect_attacks:
+            from superdj.attack_review import inspect_crop
+            from superdj.attack_witness import inspect_layers
+            instrument_crops.append(inspect_layers(x, y, ticks-start, rows, rate, origin=start))
+            attack_crops.append(inspect_crop(x, y, ticks-start, rows, rate, origin=start,
+                                              beats_per_bar=meter))
         from superdj.pulse_family import trace_bass_families
         repeats = trace_bass_families(x, y, rows, rate, beats_per_bar=meter)
         repeats["window_start_frame"] = start
@@ -397,6 +423,12 @@ def review(spec, *, devices=(), separate=None, _patches=None, _bass=None):
                            subdivision=slot%4, guide=target, frame=frame,
                            offset_us=None if frame is None else (frame-target)*1.e6/rate,
                            reason=r["reason"], votes=r.get("votes")))
+    if inspect_attacks:
+        from superdj.attack_review import compare_crops
+        from superdj.attack_witness import compare_layers
+        clock_detail["layer_audit"] = compare_layers(instrument_crops, points, rate)
+        clock_detail["attack_review"] = compare_crops(
+            attack_crops, points, rate, beats_per_bar=meter)
     source_check = None
     if front_pass is not None:
         from superdj.pulse_spatial import compare_fronts

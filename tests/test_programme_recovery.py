@@ -329,3 +329,32 @@ def test_two_refused_openings_try_a_third_candidate_but_keep_local_fallback(tmp_
         set(order),(),{'fixed_order':None,'automatic_selection':False},failure_pair=(a,b))
     assert choices[0].avoid==((c,b),(a,b))
     assert any(option.avoid==((a,b),) for option in choices)
+
+
+def test_chapter_floor_and_automatic_share_survive_a_metadata_refusal(tmp_path):
+    material=rows(tmp_path,'abcdef')
+    request=programme.ProgrammeRequest(1050)
+    manifest=playlist(material,request,'abcde')
+    manifest['programme']['primary_source_share']={'percent':80,'main_ids':list('abcd')}
+    log=tmp_path/'report.json'
+    calls=[]
+    def planner(args,records,*,route):
+        assert args._programme_chapter_floor==119.95
+        plan=fake_plan(args,records,route=route)
+        calls.append(plan['order'])
+        if 'e' in plan['order']:
+            plan['sections']['e']['predicted_chapter_seconds']=119.4
+        return plan
+    def prepare(records):
+        assert 'e' not in {r['id'] for r in records}
+        return {r['id']:{} for r in records}
+    for _ in range(2):
+        calls.clear()
+        result=programme.recover_programme(run_args(tmp_path),material,manifest,request,
+                  planner=planner,renderer=lambda args,records,plan,**_:complete(plan,records),
+                  prepare=prepare,report_path=log)
+        assert len(calls)==2 and set(result['plan']['order'])==set('abcdf')
+        ledger=json.loads(log.read_text(encoding='utf8'))
+        bad=next(x for x in ledger['events'] if x['stage']=='metadata_refusal')
+        assert bad['order']==calls[0] and bad['outside_limits']==['e']
+        assert ledger['pacing_refusals_by_source']=={'e'*64:1}

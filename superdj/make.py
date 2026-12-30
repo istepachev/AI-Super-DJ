@@ -34,12 +34,26 @@ def _make(args):
         raise ValueError('A history-checked set requires multiple tracks and excludes repeat mode')
     runtime = runtime_config()
     folder_input=len(args.inputs)==1 and Path(args.inputs[0]).expanduser().is_dir()
-    from .programme import request_from_args,select_pool
+    from .programme import request_from_args,select_pool,rolling_pool_options
     request=request_from_args(args);selection=None
     if request and len(files)<2:
         raise ValueError('Approximate-duration programme requires multiple audio sources')
     exclusions=[]
-    if request and folder_input:
+    if getattr(args, 'programme_manifest', None):
+        from .storage import read_json
+        from .storage_budget import validate_storage_path
+        manifest_path = private_path(args.programme_manifest)
+        validate_storage_path(manifest_path)
+        selection = read_json(manifest_path)
+        metadata = selection.get('programme', {})
+        selected = [Path(row['path']).resolve(strict=True) for row in selection.get('tracks', ())]
+        if (not request or metadata.get('automatic_selection') is not True or not require_unused
+                or metadata.get('allow_repeats') or metadata.get('remaining_paths')):
+            raise ValueError('A preselected automatic programme requires duration and unused-source validation')
+        if len(selected) != len(files) or set(selected) != set(files):
+            raise ValueError('The preselected manifest must match the supplied audio files exactly')
+        exclusions = metadata.get('excluded_previous_sources', [])
+    elif request and folder_input:
         retained=(private_path(args.work)/'programme_playlist.json') if getattr(args,'keep_work',False) and args.work else None
         if retained is not None and retained.is_file():
             from .programme import _resume_playlist, append_new_folder_sources
@@ -54,7 +68,7 @@ def _make(args):
                                        ffprobe=runtime.get('ffprobe','ffprobe'))
         else:
             selection=select_pool(files,request,ffprobe=runtime.get('ffprobe','ffprobe'),
-                                  allow_repeats=getattr(args,'allow_repeats',False))
+                                  allow_repeats=getattr(args,'allow_repeats',False),**rolling_pool_options(args))
         files=[Path(row['path']) for row in selection['tracks']]
         exclusions=selection['programme']['excluded_previous_sources']
     elif len(files)>1 and folder_input and not getattr(args,'allow_repeats',False):
@@ -103,6 +117,7 @@ def _make(args):
         cpu_jobs=getattr(args,'cpu_jobs',None) or (None if getattr(args,'jobs',None) is not None else runtime.get('cpu_jobs')),
         target_play_seconds=playback_defaults(long_play=getattr(args,'long_play',False),
             target_play_seconds=getattr(args,'track_play_seconds',None))['target_play_range_seconds'][1],
+        **({'programme_max_seconds': request.maximum_seconds} if request and getattr(args, 'rolling_storage', False) else {}),
         **({'probe':lambda p:probes[str(Path(p).resolve())]} if probes else {}))
     current().jobs = resources['jobs']
     current().cpu_jobs = resources['cpu_jobs']

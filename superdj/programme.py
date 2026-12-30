@@ -122,8 +122,25 @@ def _probe(path,ffprobe):
     return duration,rate
 
 
+def rolling_pool_options(args):
+    """Before analysis only. The exact combined preflight remains mandatory."""
+    if getattr(args, 'rolling_storage', False):
+        from .execution import current
+        session = current()
+        if session is not None:
+            return {'rolling_limit_bytes': session.work_budget.maximum}
+    return {}
+
+
+def _defer_source(duration, rate, rolling_limit_bytes):
+    if rolling_limit_bytes is None:
+        return False
+    from .resources import rolling_deck_floor
+    return rolling_deck_floor(duration, rate) > rolling_limit_bytes
+
+
 def select_pool(files, request, *, ffprobe='ffprobe', seed=0, allow_repeats=False, probe=None,
-                fingerprint=None, history_filter=None):
+                fingerprint=None, history_filter=None, rolling_limit_bytes=None):
     """Probe folder metadata until enough long, unique sources + small reserves.
 
     No audio/model analysis of the entire library. If comfortable material is
@@ -141,6 +158,7 @@ def select_pool(files, request, *, ffprobe='ffprobe', seed=0, allow_repeats=Fals
     ordered.sort(key=lambda p:p.stat().st_size,reverse=True)
     wanted=request.target_count+request.reserves;comfortable=min(300.,request.chapter_seconds+60.)
     candidates=[];excluded=[];hashed={};seen_comfortable=set();comfortable_names=set();probed=0
+    deferred={}
     for path in ordered:
         probed+=1
         try:duration,rate=probe(path)
@@ -150,6 +168,9 @@ def select_pool(files, request, *, ffprobe='ffprobe', seed=0, allow_repeats=Fals
         # errors, not musical refusals. They deliberately propagate.
         if duration<60:
             excluded.append({'path':str(path),'reason':'native source below one minute','duration_seconds':duration});continue
+        if _defer_source(duration,rate,rolling_limit_bytes):
+            deferred[str(path)]=[float(duration),int(rate)]
+            continue
         key=track_key(path)
         candidates.append({'path':str(path),'duration_seconds':float(duration),'sample_rate':int(rate),'track_key':key})
         if duration>=comfortable and key not in comfortable_names:
@@ -167,6 +188,10 @@ def select_pool(files, request, *, ffprobe='ffprobe', seed=0, allow_repeats=Fals
         if len(unique)>=wanted:break
     usable=len(unique);primary=min(request.target_count,usable)
     if request.count is not None and usable<request.count or primary<math.ceil(request.minimum_seconds/240):
+        if deferred:
+            from .storage_budget import StorageLimitError
+            raise StorageLimitError('Rolling source pool too small after individual deck admission. '
+                                    'No deferred recording was marked as a musical refusal.')
         raise ValueError(f'Not enough unique unused sources for the requested programme: {usable} suitable metadata candidates, '
                          f'{request.target_count} intended tracks (+{request.reserves} reserves); '
                          f'at least {math.ceil(request.minimum_seconds/240)} ordinary-length slots needed. No repeated or partial export.')
@@ -177,18 +202,21 @@ def select_pool(files, request, *, ffprobe='ffprobe', seed=0, allow_repeats=Fals
     remaining=[row['path'] for row in candidates if row['path'] not in selected_paths|excluded_paths]
     inspected={str(p) for p in ordered[:probed]}
     remaining.extend(str(p) for p in ordered if str(p) not in inspected and str(p) not in selected_paths|excluded_paths)
-    remaining=list(dict.fromkeys(remaining))
+    # Keep these unselected recordings available to a later run under a
+    # different limit. Do not lose their probes or promote them to a ban.
+    remaining=list(dict.fromkeys([*remaining,*deferred]))
     return {'tracks':tracks,'selection':'automatic approximate-duration folder selection',
             'programme':{**request.as_dict(),'automatic_selection':True,'allow_repeats':bool(allow_repeats),
                          'primary_ids':[t['id'] for t in tracks[:primary]],'reserve_ids':[t['id'] for t in tracks[primary:]],
                          'source_probes':unique,'folder_files':len(files),'probed_files':probed,
                          'remaining_paths':remaining,
-                         'remaining_probes':{row['path']:[row['duration_seconds'],row['sample_rate']] for row in candidates if row['path'] in set(remaining)},
+                         'remaining_probes':{**{row['path']:[row['duration_seconds'],row['sample_rate']] for row in candidates if row['path'] in set(remaining)},**deferred},
                          'excluded_previous_sources':previous,'excluded_metadata_sources':excluded,
                          'selection_seconds':time.perf_counter()-started}}
 
 
-def expand_reserve_batch(playlist,records,request,*,ffprobe='ffprobe',probe=None,fingerprint=None):
+def expand_reserve_batch(playlist,records,request,*,ffprobe='ffprobe',probe=None,fingerprint=None,
+                         rolling_limit_bytes=None):
     """Consume only a small next distinct reserve batch; never re-probe a path."""
     from .history import content_hash,track_key,read_history,import_cue_folder
     from .cues import runtime_config
@@ -205,6 +233,7 @@ def expand_reserve_batch(playlist,records,request,*,ffprobe='ffprobe',probe=None
     names={track_key(r['path']) for r in records};hashes={_source_identity(r) for r in records}
     probe=probe or (lambda path:_probe(path,ffprobe));fingerprint=fingerprint or content_hash
     new=[];excluded=meta.setdefault('excluded_metadata_sources',[])
+    deferred={}
     while remaining and len(new)<request.reserves:
         raw=remaining.popleft();path=Path(raw)
         if not path.is_file():
@@ -219,6 +248,9 @@ def expand_reserve_batch(playlist,records,request,*,ffprobe='ffprobe',probe=None
             excluded.append({'path':raw,'reason':'unreadable reserve metadata','detail':str(error)[:200]});continue
         if duration<60:
             excluded.append({'path':raw,'reason':'native reserve below one minute','duration_seconds':duration});continue
+        if _defer_source(duration,rate,rolling_limit_bytes):
+            deferred[raw]=[float(duration),int(rate)]
+            continue
         digest=fingerprint(path)
         if digest in hashes or digest in used_hashes:
             excluded.append({'path':raw,'reason':'reserve duplicate/completed recording hash'});continue
@@ -229,7 +261,9 @@ def expand_reserve_batch(playlist,records,request,*,ffprobe='ffprobe',probe=None
         playlist['tracks'].append(track);meta['reserve_ids'].append(track['id'])
         meta['source_probes'].append({'path':track['path'],'duration_seconds':float(duration),'sample_rate':int(rate),'track_key':key,'source_sha256':digest})
         new.append(track)
-    meta['remaining_paths']=list(remaining)
+    meta['remaining_paths']=[*remaining,*deferred]
+    if deferred:
+        meta.setdefault('remaining_probes',{}).update(deferred)
     return new
 
 
@@ -264,7 +298,7 @@ def run_playlist(args,request):
             playlist=saved
         else:
             playlist=select_pool(files,request,ffprobe=args.ffprobe,seed=args.seed or 0,
-                                 allow_repeats=getattr(args,'allow_repeats',False))
+                                 allow_repeats=getattr(args,'allow_repeats',False), **rolling_pool_options(args))
     if saved is not None:
         playlist=_resume_playlist(playlist,saved,request,
                                   allow_repeats=job['allow_repeats'],ffprobe=args.ffprobe)
@@ -354,6 +388,14 @@ def assert_new_sources(records):
         raise RuntimeError(f'Selected music entered completed history during this programme: {excluded or conflicts}; no duplicate publication')
 
 
+def _matches_primary_share(ids, request):
+    share = request.get('primary_source_share')
+    if share is None:
+        return True
+    expected = (len(ids) * share['percent'] + 50) // 100
+    return len(set(ids).intersection(share['main_ids'])) == expected
+
+
 def _pacing(times,request,*,measurement):
     if not times or any(not math.isfinite(t) for t in times):raise ValueError('Programme chapters must be finite and nonempty')
     count=len(times);normal=sum(180-.05<=t<=240+.05 for t in times);required=math.ceil(.8*count-1e-9)
@@ -385,6 +427,10 @@ def require_actual(plan,records,rendered):
     if rendered.get('assembly_verification',{}).get('verified') is not True:
         raise RuntimeError('No verified complete assembly for approximate programme')
     tracks=rendered['tracks'];rate=rendered['sample_rate'];total=rendered['total_frames']
+    if [track['id'] for track in tracks] != list(plan['order']):
+        raise ValueError('Rendered programme changed the planned source order')
+    if not _matches_primary_share([track['id'] for track in tracks], plan['programme_request']):
+        raise ValueError('Rendered programme changed the required source-folder proportion')
     audit_playtime(plan,records,tracks=tracks,total_frames=total,sample_rate=rate)
     starts=[t['set_start_frame'] for t in tracks]+[total]
     audit=_pacing([(b-a)/rate for a,b in zip(starts,starts[1:])],plan['programme_request'],
@@ -410,11 +456,23 @@ def _engine_identity():
                                  'native_control_recovery.py','kick_grid.py','attack_references.py','timing_safety.py',
                                  'native_body_timing.py','native_sample_timing.py',
                                  'attack_candidate.py','native_onset_blend.py','native_onset_estimate_witness.py',
-                                 'percussion.py','transition_quality.py')})
+                                 'percussion.py','transition_quality.py','programme.py','rolling_prefix.py',
+                                 'zhilin_late.py','integrity.py','attack_preflight.py','attack_priority.py',
+                                 'programme_balance.py',
+                                 'difficult_mix.py','source_observability.py','rolling_stems.py',
+                                 *(p.name for p in root.glob('pulse*.py')),
+                                 *(p.name for p in root.glob('review*.py')))})
+
+
+def _window_ids(order, pair):
+    if pair is None:
+        return order
+    at = order.index(pair[0])
+    return order[max(0, at-1):min(len(order), at+3)]
 
 
 def _physical(plan,records,rate,pair=None):
-    """Exact local programme context, not a permanent source or pair ban."""
+    """Fingerprint source windows and geometry before transition decisions."""
     order=plan['order'];by_id={r['id']:r for r in records};sections=plan.get('sections',{})
     edges={(e['from'],e['to']):e for e in plan['edges']}
     def source(k):
@@ -422,17 +480,32 @@ def _physical(plan,records,rate,pair=None):
         return {'identity':_source_identity(r),'start_frame':round(float(s.get('start',0))*rate),
                 'end_frame':round(float(s.get('end',0))*rate),'backend':r.get('rubberband_engine_override'),
                 'profile':r.get('rubberband_profile_override'),'playback_intent':r.get('playback_intent'),
-                'rhythm_evidence':_structural_context(r,rate)}
+                'rhythm_evidence':_structural_context(r,rate),
+                'timeline_edit':r.get('timeline_edit'), 'protected_ranges':r.get('protected_ranges'),
+                'section':s,'cue_candidates':r.get('cue_candidates'),'vocal_stem':r.get('vocal_stem'),
+                'key':r.get('key'),'duration':r.get('duration',r.get('duration_seconds'))}
     def edge(a,b):
         e=edges[a,b]
         return {'source_identities':[_source_identity(by_id[a]),_source_identity(by_id[b])],
-                **{k:e[k] for k in ('overlap_bars','overlap_beats','transition_policy','cue_locks','handoff_windows','mid_energy_mode') if k in e}}
-    if pair is None:ids=order
-    else:
-        at=order.index(pair[0]);ids=order[max(0,at-1):min(len(order),at+3)]
-    return _digest({'engine':_engine_identity(),'sample_rate':rate,'style':plan.get('style'),'sources':[source(k) for k in ids],
+                **{k:e[k] for k in ('overlap_bars','overlap_beats','transition_policy','cue_locks','handoff_windows','mid_energy_mode',
+                    'automatic_overlap_width','control_points','source_subdivisions','phase_targets') if k in e}}
+    ids=_window_ids(order,pair)
+    return _digest({'engine':_engine_identity(),'sample_rate':rate,'style':plan.get('style'),
+                    'mixing':plan.get('mixing_preferences'), 'sources':[source(k) for k in ids],
+                    'native_fronts':plan.get('prefer_native_fronts'),
+                    'clock_recovery':plan.get('allow_supported_native_clock_recovery'),
+                    'tempo_reset':(plan.get('constraints') or {}).get('allow_tempo_reset'),
                     'edges':[edge(a,b) for a,b in zip(ids,ids[1:])],
                     'failed_pair':[_source_identity(by_id[k]) for k in pair] if pair else None})
+
+
+def _trial_identity(plan, records, rate, pair=None):
+    """Reusing a refusal also requires identical signal-affecting edge controls."""
+    from .rolling_prefix import signal_edges
+    ids = _window_ids(plan['order'], pair)
+    edges = {(e['from'], e['to']): e for e in plan['edges']}
+    return _digest({'window': _physical(plan, records, rate, pair),
+                    'controls': signal_edges([edges[a, b] for a, b in zip(ids, ids[1:])])})
 
 
 def _exhausted_opening(plan, journal, pair):
@@ -458,6 +531,45 @@ def _exhausted_opening(plan, journal, pair):
                     or selection.get('boundary') not in ('start', 'end', 'backend_profile')):
                 return False
     return True
+
+
+def _exhausted_local_pair(plan, journal, pair):
+    """Recognize a complete, isolated search even halfway through a set.
+
+    A previous successful adjustment is independent only if it touched no
+    incident deck. Never infer a refusal from an interrupted or interleaved
+    search, missing ownership evidence, or a selection after the last error.
+    """
+    order = plan['order']
+    incident = set(zip(order, order[1:]))
+    attempts = journal.get('attempts')
+    if (journal.get('status') != 'failed' or pair not in incident
+            or not isinstance(attempts, list) or not attempts):
+        return False
+    start = order.index(pair[0])
+    local = set(order[max(start-1, 0):start+3])
+    started = False
+    for i, step in enumerate(attempts, 1):
+        if not isinstance(step, dict) or type(step.get('attempt')) is not int or step['attempt'] != i:
+            return False
+        edge = step.get('from'), step.get('to')
+        choice = step.get('selection')
+        if edge not in incident or (i == len(attempts)) != (choice is None):
+            return False
+        if choice is not None:
+            if (not isinstance(choice, dict) or choice.get('timing_or_pitch_threshold_changed')
+                    or choice.get('boundary') not in ('start', 'end', 'start,end', 'backend_profile')
+                    or choice.get('changed_track') not in edge):
+                return False
+        if edge != pair:
+            if started or choice is None or choice['changed_track'] in local:
+                return False
+            continue
+        evidence = step.get('evidence')
+        if not isinstance(evidence, dict) or evidence.get('failed_track') not in pair:
+            return False
+        started = True
+    return started
 
 
 def _recovery_states(plan,records,journal,failed_pair):
@@ -546,6 +658,18 @@ def _programme_settings(args,playlist,records,request):
                   'explicit_count':request.count,'required_ids':sorted(required),'required_edges':[list(x) for x in user_pairs],
                   'fixed_order':list(primary) if args.mode=='fixed' else None,
                   'adaptive_chapter_target':automatic and getattr(args,'track_play_seconds',None) is None and request.chapter_seconds==210.}
+    share = meta.get('primary_source_share') if automatic else None
+    if share is not None:
+        if not isinstance(share, dict):
+            raise ValueError('Invalid primary source proportion in programme manifest')
+        percent, main_ids = share.get('percent'), share.get('main_ids')
+        if (type(percent) is not int or not 1 <= percent <= 99 or not isinstance(main_ids, list)
+                or not all(isinstance(k, str) for k in main_ids) or len(set(main_ids)) != len(main_ids)
+                or not set(main_ids) <= set(by_id)):
+            raise ValueError('Invalid primary source proportion in programme manifest')
+        request_data['primary_source_share'] = {'percent': percent, 'main_ids': sorted(set(main_ids))}
+        if not _matches_primary_share(primary, request_data):
+            raise ValueError('Initial programme violates the selected source proportion')
     if not automatic:request_data['reserve_count']=0
     return primary,required,user_pairs,request_data
 
@@ -572,7 +696,7 @@ def _capacity_context(records, settings, rate, args):
 
 
 def _proposals_after(proposal,plan,records,by_id,required,user_pairs,request,*,failure_pair=None,
-                     failure_owner=None,pacing=None,failed_order=None,unsupported=()):
+                     failure_owner=None,pacing=None,failed_order=None,unsupported=(),pacing_history=None):
     """Bounded distinct routes: preserve old boundaries first, then release
     affected roles only; replace optional slots with unused reserves, never
     truncate a failing programme to fit the retry loop.
@@ -597,7 +721,22 @@ def _proposals_after(proposal,plan,records,by_id,required,user_pairs,request,*,f
         for retention in ('all','unchanged') if anchor else ('all',):
             result.append(_Proposal(ids,tuple(order) if order else None,filtered,kept,anchor,retention,reason,chapter_target))
     blocked=[k for k in optional if k in unsupported]
+    def balanced(*, times=None):
+        from .programme_balance import balanced_proposals
+        for ids in balanced_proposals(current,by_id,missing,required,request,
+                                      blocked=blocked,times=times,past=pacing_history):
+            target=proposal.chapter_target
+            if len(ids)<len(current) and request.get('adaptive_chapter_target'):
+                target=min(240.,max(180.,round(request['target_seconds']/len(ids)/5)*5.))
+            # Try existing geometry before releasing incident boundaries.
+            # A rejected plan with no audio approval can then be replanned.
+            add(ids,order=ids if plan else None,prefix=(),chapter_target=target,
+                reason='quota-preserving replacement at affected chapters')
+            if plan and not plan.get('_programme_retained_profiles'):
+                add(ids,prefix=(),anchor=None,chapter_target=target,
+                    reason='quota-preserving fresh metadata route')
     if blocked:
+        balanced()
         # A stock source with no automatic window at any permitted length
         # cannot benefit from another partner. Replace proven failures first.
         replace_count=min(len(blocked),len(missing))
@@ -620,6 +759,7 @@ def _proposals_after(proposal,plan,records,by_id,required,user_pairs,request,*,f
     if not actual_pair and plan and pacing:
         chapter_times = pacing.get('chapters_seconds') or [plan['sections'][k]['predicted_chapter_seconds'] for k in current]
         by_chapter = dict(zip(current, chapter_times))
+        balanced(times=by_chapter)
         outside = sorted((k for k in optional if not 180-.05<=by_chapter[k]<=240+.05),
                          key=lambda k:(-max(0.,180-by_chapter[k],by_chapter[k]-240),_native_capacity(by_id[k]),k))
         if request.get('adaptive_chapter_target'):
@@ -723,6 +863,54 @@ def _proposals_after(proposal,plan,records,by_id,required,user_pairs,request,*,f
     return result
 
 
+def _prioritize_local(options, plan, by_id, required, user_pairs, settings,
+                      folders, past, owner, pair):
+    """Prefer a compatible same-folder reserve without banning recordings."""
+    order = tuple(plan['order'])
+    if (not settings.get('automatic_selection') or settings.get('fixed_order') is not None
+            or owner in required or owner not in folders or owner not in pair
+            or pair in user_pairs or pair not in tuple(zip(order, order[1:]))):
+        return options
+    pos = order.index(owner)
+    neighbours = [k for k in order[max(0, pos-1):pos+2] if k != owner]
+
+    def distance(k):
+        try:
+            speed = float(by_id[k]['bpm'])
+            rates = [float(by_id[n]['bpm']) for n in neighbours]
+            if not all(math.isfinite(bpm) and bpm > 0 for bpm in [speed, *rates]):
+                return math.inf
+            return max(abs(math.log(speed / bpm)) for bpm in rates)
+        except (ValueError, KeyError, TypeError):
+            return math.inf
+
+    def rank(option):
+        seq = option.order
+        if (not seq or len(seq) != len(order) or option.retention not in ('all', 'unchanged')
+                or seq[:pos] != order[:pos] or seq[pos+1:] != order[pos+1:]):
+            return (2,)
+        k = seq[pos]
+        if k in order or folders.get(k) != folders[owner] or not _matches_primary_share(seq, settings):
+            return (2,)
+        return (0 if option.retention == 'all' else 1, past.get(k, 0),
+                distance(k), -_native_capacity(by_id[k]))
+
+    choices = sorted(options, key=rank)
+    # After separate failed contexts an optional recording may be left out
+    # only in an automatic, approximate count. A new complete plan must
+    # still pass the original metadata and rendered CUE gates.
+    if (past.get(owner, 0) >= 2 and settings.get('explicit_count') is None
+            and len(order) > 2 and owner not in {k for edge in user_pairs for k in edge}):
+        reduced = order[:pos]+order[pos+1:]
+        times = [plan.get('sections', {}).get(k, {}).get('predicted_chapter_seconds') for k in reduced]
+        if (all(isinstance(t, (int, float)) and math.isfinite(t) for t in times)
+                and _matches_primary_share(reduced, settings)
+                and _pacing(times, settings, measurement='optional omission estimate')['passed']):
+            choices.insert(0, _Proposal(reduced, order=reduced, anchor=plan,
+                                       reason='retain neighbouring boundaries after repeated local refusals'))
+    return choices
+
+
 def _route_controls(args,proposal,user_pairs):
     required=list(user_pairs)
     for pair in zip(proposal.prefix,proposal.prefix[1:]):
@@ -784,6 +972,26 @@ def _retain_profiles(anchor,plan,records):
         r['rubberband_profile_override']=profiles[k]
 
 
+def _initial_proposal(args, primary, records, playlist):
+    seed = (playlist.get('programme') or {}).get('recovery_seed')
+    if seed is None or args.mode == 'fixed':
+        return _Proposal(primary, primary if args.mode == 'fixed' else None)
+
+    anchor = seed['anchor']
+    ordered = tuple(anchor['order'])
+    sources = {r['id']: _source_identity(r) for r in records}
+    if not ordered or len(set(ordered)) != len(ordered) or not set(ordered) <= set(primary):
+        raise ValueError('Retained automatic route does not match the selected sources')
+    if {key: sources[key] for key in ordered} != seed['source_sha256']:
+        raise ValueError('A source in the retained automatic route changed')
+    if [(e['from'], e['to']) for e in anchor['edges']] != list(zip(ordered, ordered[1:])):
+        raise ValueError('Retained automatic route has inconsistent adjacent edges')
+    if len(ordered) == len(primary):
+        return _Proposal(primary, order=ordered, anchor=anchor, reason='retry retained complete automatic route')
+    return _Proposal(primary, prefix=ordered, anchor=anchor, retention='unchanged',
+                     reason='retain previously checked automatic opening')
+
+
 def _work_root(work):
     import tempfile
     from .storage_budget import validate_storage_path
@@ -820,6 +1028,11 @@ def recover_programme(args,records,playlist,request,*,planner,renderer,prepare,g
             'initial_primary_ids':list(primary),'available_reserve_count':len(records)-len(primary),'events':[],
             'audio_attempts':0,'proposal_attempts':0,'best_prediction':None,'status':'searching'}
     refused_contexts=set();refused_programmes=set();structural_contexts=set();refused_metadata=set()
+    pacing_history={};expanded_metadata=set()
+    refusal_counts={}
+    folders = {row['id']: row['folder'] for row in
+               (playlist.get('programme') or {}).get('source_probes', ())
+               if row.get('id') and row.get('folder')}
     event_path=None;prior=None
     if report_path:
         validate_storage_path(report_path)
@@ -833,6 +1046,16 @@ def recover_programme(args,records,playlist,request,*,planner,renderer,prepare,g
             refused_contexts.update(prior.get('refused_contexts',[]));refused_programmes.update(prior.get('refused_programmes',[]))
             structural_contexts.update(prior.get('structural_contexts',[]))
             refused_metadata.update(prior.get('refused_metadata',[]))
+            # Source IDs alone are local to one manifest. Carry over ranking
+            # evidence only for the exact recording. Never blacklist it.
+            history_by_source=prior.get('pacing_refusals_by_source') or {}
+            prior_counts = prior.get('local_refusals_by_source') or {}
+            for k, row in by_id.items():
+                n = prior_counts.get(_source_identity(row))
+                if type(n) is int and n > 0:
+                    refusal_counts[k] = n
+            pacing_history.update({k:history_by_source[_source_identity(row)] for k,row in by_id.items()
+                                   if _source_identity(row) in history_by_source})
             report['prior_refusals_retained']=len(refused_contexts)+len(refused_programmes)
     def structurally_unsupported():
         if not settings['automatic_selection'] or not structural_contexts:return set()
@@ -843,6 +1066,8 @@ def recover_programme(args,records,playlist,request,*,planner,renderer,prepare,g
         report['refused_contexts']=sorted(refused_contexts);report['refused_programmes']=sorted(refused_programmes)
         report['structural_contexts']=sorted(structural_contexts);report['structurally_unsupported_ids']=sorted(unsupported)
         report['refused_metadata']=sorted(refused_metadata)
+        report['local_refusals_by_source']={_source_identity(by_id[k]):n for k,n in refusal_counts.items()}
+        report['pacing_refusals_by_source']={_source_identity(by_id[k]):n for k,n in pacing_history.items()}
         if event_path:
             with event_path.open('a',encoding='utf8') as stream:stream.write(json.dumps(event,ensure_ascii=False,allow_nan=False)+'\n')
         # Audio refusals/debt, new reserve batches and terminal states are
@@ -864,7 +1089,7 @@ def recover_programme(args,records,playlist,request,*,planner,renderer,prepare,g
             report.update(capacity=prior['capacity'],capacity_input_signature=proof_key,status='capacity_exhausted')
             note(stage='structural_capacity_exhausted',capacity=report['capacity'],reused_exact_proof=True)
             raise ProgrammeCapacityExhausted(report)
-    first=_Proposal(primary,primary if args.mode=='fixed' else None)
+    first=_initial_proposal(args, primary, records, playlist)
     queue=deque([first]);enqueued={first.key()};seen_requests=set();seen_physical=set();prepared={}
     capacity_profiles={};capacity_signature=None
     def check_capacity(plan):
@@ -896,11 +1121,18 @@ def recover_programme(args,records,playlist,request,*,planner,renderer,prepare,g
     def next_options(proposal,plan,rows,*,pair=None,owner=None,audit=None,failed_order=None):
         nonlocal last_search
         last_search=(proposal,plan,rows,pair,owner,audit,failed_order)
-        return _proposals_after(proposal,plan,rows,by_id,required,user_pairs,settings,
-                                failure_pair=pair,failure_owner=owner,pacing=audit,failed_order=failed_order,unsupported=unsupported)
+        options = _proposals_after(proposal,plan,rows,by_id,required,user_pairs,settings,
+                                failure_pair=pair,failure_owner=owner,pacing=audit,failed_order=failed_order,
+                                unsupported=unsupported,pacing_history=pacing_history)
+        if plan and pair and owner and not audit and owner in folders:
+            return _prioritize_local(options, plan, by_id, required, user_pairs,
+                                     settings, folders, refusal_counts, owner, pair)
+        return options
     def enqueue(proposals,*,front=False):
         additions=[]
         for item in proposals:
+            if not _matches_primary_share(item.ids, settings):
+                continue
             key=item.key()
             if key in seen_requests or key in enqueued or unsupported.intersection(item.ids):continue
             enqueued.add(key);additions.append(item)
@@ -936,6 +1168,11 @@ def recover_programme(args,records,playlist,request,*,planner,renderer,prepare,g
         attempt=report['proposal_attempts'];attempt_work=root/f'attempt-{attempt:03}'
         validate_storage_path(attempt_work);attempt_work.mkdir(exist_ok=False)
         trial=copy(args);trial.work=str(attempt_work);trial_rows=[deepcopy(by_id[k]) for k in proposal.ids]
+        trial._defer_programme_plan_write=True
+        # Rank legal chapter lengths by the exact same floor used by
+        # _pacing. The generic short-edit planner otherwise prefers some
+        # 60-119 s chapters that can never reach programme acceptance.
+        trial._programme_chapter_floor=settings['chapter_range_seconds'][0]-.05
         if proposal.chapter_target is not None:trial.track_play_seconds=proposal.chapter_target
         plan=None;begin=time.perf_counter()
         try:
@@ -964,13 +1201,22 @@ def recover_programme(args,records,playlist,request,*,planner,renderer,prepare,g
             if audit and 'duration_seconds' in audit:
                 old=report['best_prediction']
                 if old is None or abs(audit['duration_seconds']-settings['target_seconds'])<abs(old['duration_seconds']-settings['target_seconds']):report['best_prediction']=audit
-            metadata_physical=_physical(plan,trial_rows,rate) if plan and plan.get('sections') else None
+            metadata_physical=_trial_identity(plan,trial_rows,rate) if plan and plan.get('sections') else None
             duplicate=metadata_physical is not None and metadata_physical in refused_metadata
             if metadata_physical:refused_metadata.add(metadata_physical)
+            chapter_order=list(plan['order']) if plan else list(failed_order or ())
+            bad=[k for k,t in zip(chapter_order,(audit or {}).get('chapters_seconds') or ())
+                 if not 119.95<=t<=300.05]
+            if not duplicate:
+                for k in bad:pacing_history[k]=pacing_history.get(k,0)+1
             note(stage='metadata_refusal',attempt=attempt,reason=str(error),proposal=proposal.reason,
-                 ids=list(proposal.ids),audit=audit,pair=pair,failed_sources=list(sources),planning_seconds=time.perf_counter()-begin)
+                 ids=list(proposal.ids),order=chapter_order,physical=metadata_physical,outside_limits=bad,
+                 audit=audit,pair=pair,failed_sources=list(sources),planning_seconds=time.perf_counter()-begin)
             if audit and plan:check_capacity(plan)
-            if duplicate:continue
+            # On resume the old refusal is durable but the in-memory queue
+            # is gone. Restore options once, without retrying its audio.
+            if duplicate and metadata_physical in expanded_metadata:continue
+            if metadata_physical:expanded_metadata.add(metadata_physical)
             # Several missing ordinary chapters can require more replacements
             # than the currently analyzed reserve pool. Admit the next small
             # reserve batch now before enumerating many equivalent poor routes.
@@ -982,13 +1228,14 @@ def recover_programme(args,records,playlist,request,*,planner,renderer,prepare,g
             # Lower viable counts must get a real chance before the existing
             # queue of many single substitutions at the same failing count.
             shorter=[option for option in options if len(option.ids)<len(proposal.ids) and option.chapter_target is not None]
-            enqueue(shorter,front=True)
+            focused=[item for item in options if item.reason.startswith('quota-preserving')]
+            enqueue([*focused,*shorter],front=True)
             enqueue(option for option in options if len(option.ids)>=len(proposal.ids) or option.chapter_target is None)
             continue
         except Exception as error:
             report['status']='service_failure';note(stage='service_failure',attempt=attempt,error_type=type(error).__name__,reason=str(error),info=getattr(error,'info',None));raise
-        physical=_physical(plan,trial_rows,rate)
-        blocking_pairs=[pair for pair in zip(plan['order'],plan['order'][1:]) if _physical(plan,trial_rows,rate,pair) in refused_contexts]
+        physical=_trial_identity(plan,trial_rows,rate)
+        blocking_pairs=[pair for pair in zip(plan['order'],plan['order'][1:]) if _trial_identity(plan,trial_rows,rate,pair) in refused_contexts]
         blocked=bool(blocking_pairs)
         if physical in seen_physical or physical in refused_programmes or blocked:
             note(stage='identical_physical_proposal_skipped',attempt=attempt,physical=physical,known_refused_local_context=blocked)
@@ -1010,11 +1257,15 @@ def recover_programme(args,records,playlist,request,*,planner,renderer,prepare,g
             full,full_rows,anchor,anchor_rows=_recovery_states(plan,trial_rows,journal,pair)
             full=getattr(error,'failed_candidate_plan',full);full_rows=getattr(error,'failed_candidate_records',full_rows)
             if pair[0] in full['order'] and pair[1] in full['order']:
-                refused_contexts.add(_physical(full,full_rows,rate,pair))
-                if _exhausted_opening(plan, journal, pair):
-                    refused_contexts.add(_physical(plan,trial_rows,rate,pair))
+                refused_contexts.add(_trial_identity(full,full_rows,rate,pair))
+                if (_exhausted_opening(plan, journal, pair)
+                        or _exhausted_local_pair(plan, journal, pair)):
+                    refused_contexts.add(_trial_identity(plan,trial_rows,rate,pair))
             refused_programmes.add(physical)
-            note(stage='finite_musical_refusal',attempt=attempt,pair=list(pair),owner=error.evidence.get('failed_track'),
+            owner = error.evidence.get('failed_track')
+            if owner in pair and owner in by_id:
+                refusal_counts[owner] = refusal_counts.get(owner, 0) + 1
+            note(stage='finite_musical_refusal',attempt=attempt,pair=list(pair),owner=owner,
                  reason=str(error),physical=physical,journal=str(journal_path) if journal else None)
             enqueue(next_options(proposal,anchor,anchor_rows,pair=pair,owner=error.evidence.get('failed_track')),front=True)
             continue
@@ -1126,7 +1377,8 @@ def run(args,playlist,request,session):
         with session.phase('planning_wall'):return plan(trial,rows,**controls)
     def grow(existing):
         with session.phase('reserve_selection_wall'):
-            tracks=expand_reserve_batch(playlist,existing,request,ffprobe=args.ffprobe)
+            tracks=expand_reserve_batch(playlist,existing,request,ffprobe=args.ffprobe,
+                                        **rolling_pool_options(args))
         if not tracks:return []
         # Commit identities before potentially interrupted model work so a
         # restart revisits the same reserves and their verified cache entries.
@@ -1136,5 +1388,7 @@ def run(args,playlist,request,session):
         new=analyze_batch(trial,'reserve_analysis_wall')
         index.source_identities.update({r['id']:_source_identity(r) for r in new})
         return new
-    return recover_programme(args,records,playlist,request,planner=planner,renderer=render,prepare=prepare,grow=grow if automatic else None,
-                            report_path=output/f'{name}_programme_recovery.json')
+    from .rolling_prefix import local_retries
+    with local_retries(getattr(args, 'rolling_storage', False), shared_root=args._programme_work_root):
+        return recover_programme(args,records,playlist,request,planner=planner,renderer=render,prepare=prepare,grow=grow if automatic else None,
+                                report_path=output/f'{name}_programme_recovery.json')

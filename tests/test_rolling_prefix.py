@@ -21,7 +21,8 @@ def test_native_dependencies_keep_the_full_clock_and_source(tmp_path):
     assert dependency({'path': record['path']}) is None
 
 
-@pytest.mark.parametrize('change', ['last', 'middle', 'first', 'source', 'prefix', 'quit'])
+@pytest.mark.parametrize('change', ['last', 'middle', 'first', 'source', 'prefix', 'quit',
+                                    'subfolder', 'escape', 'collision', 'unshared'])
 def test_prefix_is_scoped_checked_and_sample_exact(tmp_path, change):
     rate = 48000
     rng = np.random.default_rng(128)
@@ -61,14 +62,41 @@ def test_prefix_is_scoped_checked_and_sample_exact(tmp_path, change):
         assert warnings == [str(i) for i in range(len(decks))]
         return start, writer.digest.hexdigest(), [c['set_start_frame'] for c in clips], edges
 
-    with local_retries(True) as prefix:
+    moving = change in ('subfolder', 'escape', 'collision', 'unshared')
+    root = tmp_path / 'series'
+    if moving:
+        partial = root / 'first' / partial.name
+        partial.parent.mkdir(parents=True)
+    shared = root if moving and change != 'unshared' else None
+    with local_retries(True, shared_root=shared) as prefix:
         _, *expected = assemble(prefix, tmp_path/'reference', keys)
         data = sf.read(partial, dtype='float32')[0]
         partial.unlink()
         with pytest.raises(TransitionFailure):
             assemble(prefix, tmp_path/'initial', keys, stop=4)
         assert partial.exists()
-        if change == 'source':
+        if moving:
+            saved = partial
+            partial = (tmp_path if change == 'escape' else root) / 'second' / saved.name
+            partial.parent.mkdir()
+            if change == 'collision':
+                partial.write_bytes(b'other proposal')
+            if change != 'subfolder':
+                with pytest.raises(ValueError, match='cannot transfer'):
+                    assemble(prefix, tmp_path/'blocked', keys)
+                assert prefix.path == saved and saved.exists()
+                if change == 'collision':
+                    assert partial.read_bytes() == b'other proposal'
+                else:
+                    assert not partial.exists()
+            else:
+                keys[4] = (*keys[4][:2], 'different join')
+                with local_retries(True) as inner:
+                    assert inner is prefix
+                    start, *actual = assemble(inner, tmp_path/'retry', keys)
+                assert not saved.exists() and start == 3 and actual == expected
+                np.testing.assert_array_equal(sf.read(partial, dtype='float32')[0], data)
+        elif change == 'source':
             Path(keys[1][0]).write_bytes(b'changed source')
             with pytest.raises(ValueError, match='Original source changed'):
                 assemble(prefix, tmp_path/'retry', keys)
@@ -145,3 +173,31 @@ def test_full_render_recovers_without_replaying_verified_pcm(tmp_path, monkeypat
     assert proof['assembly_verification']['pcm_sha256'] == cold['assembly_verification']['pcm_sha256']
     assert [t['start_seconds'] for t in proof['tracks']] == [t['start_seconds'] for t in cold['tracks']]
     np.testing.assert_array_equal(sf.read(tmp_path/'result.wav')[0], sf.read(tmp_path/'cold.wav')[0])
+
+
+def test_independent_programmes_never_inherit_an_unrelated_prefix(tmp_path):
+    with local_retries(True, shared_root=tmp_path) as first:
+        with local_retries(True, shared_root=tmp_path) as same:
+            assert same is first
+        (tmp_path / 'another').mkdir()
+        with local_retries(True, shared_root=tmp_path/'another') as separate:
+            assert separate is not first
+        with local_retries(False) as inactive:
+            assert inactive is None
+        with local_retries(True) as continuation:
+            assert continuation is first
+
+def test_only_diagnostics_on_the_selected_adjacent_edges_are_ignored():
+    record = {'path': 'a', 'provenance': {'source_sha256': '0123'}}
+    edge = {'from': 'a', 'to': 'b', 'selected_immediate_rank': 2,
+            'top3_candidates': [1], 'top7_candidates': [2], 'delay': 1.e-9}
+    def signature(selected, *extra):
+        return dependency(record, 'a', 0, {}, None, None, (), {}, None, None, None,
+                          None, None, 0., [], [selected], *extra)
+    report = dict(edge, selected_immediate_rank=1, top3_candidates=[], top7_candidates=[])
+    assert signature(edge) == signature(report)
+    assert edge['selected_immediate_rank'] == 2 and edge['top7_candidates'] == [2]
+    assert signature(edge) != signature(dict(report, delay=1.e-10))
+    assert signature(edge) != signature(dict(report, future_signal=True))
+    assert signature(edge, None) != signature(report, None)
+    assert dependency(record, [edge]) != dependency(record, [report])
