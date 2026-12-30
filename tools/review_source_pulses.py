@@ -429,6 +429,9 @@ def review(spec, *, devices=(), separate=None, _patches=None, _bass=None):
         clock_detail["layer_audit"] = compare_layers(instrument_crops, points, rate)
         clock_detail["attack_review"] = compare_crops(
             attack_crops, points, rate, beats_per_bar=meter)
+        from superdj.onset_clock import inspect_controls
+        clock_detail["control_preview"] = inspect_controls(
+            [*ticks, q[-1]], [*targets, intended[-1]], passes, attack_crops, points, rate)
     source_check = None
     if front_pass is not None:
         from superdj.pulse_spatial import compare_fronts

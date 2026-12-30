@@ -82,3 +82,35 @@ def test_reserved_beds_do_not_repeat_any_recording_from_the_first_two_panels():
     for name in ("pulse-separated-v1.json", "pulse-holdout-v2.json"):
         prior = json.loads((ROOT/name).read_text("utf-8-sig"))
         assert not new.intersection(row.get("sha256") for row in prior)
+
+
+def test_blind_panel_is_live_only_and_has_the_reserved_digest():
+    from tools.benchmark_separated_onsets import BANKS, read_cases, run
+    from tools.separated_evidence import compact
+
+    assert len(read_cases("blind")) == 48
+    with pytest.raises(SystemExit) as exc:
+        run(["--suite", "blind"])
+    assert exc.value.code == 2
+    data = panel("holdout")
+    data.update(panel="blind", live=False, bank=BANKS["blind"][1])
+    with pytest.raises(ValueError, match="Incompatible"):
+        rescore(data)
+    with pytest.raises(ValueError, match="fingerprint"):
+        compact(dict(rate=48000, live=True, groups={}), "archive")
+
+
+def test_later_packaging_cannot_relabel_an_old_run_as_a_new_detector():
+    from tools.separated_evidence import compact, COLUMNS, _change_time
+
+    fixed = panel("holdout")
+    main = rescore(fixed)
+    main["bank"] = fixed["bank"]
+    main["scenes"] = []
+    for label, meter, tones, pcm, drum, rows in fixed["scenes"]:
+        signed = [dict(zip(COLUMNS, line, strict=True)) for line in rows]
+        converted = [dict(zip(COLUMNS, _change_time(row, 1), strict=True)) for row in signed]
+        main["scenes"].append(dict(scene=label, meter=meter, tones=tones,
+                                   stereo=pcm, drums=drum, rows=converted))
+    report = dict(rate=48000, live=True, groups={"holdout": main}, selector=fixed["selector"])
+    assert compact(report, "holdout") == fixed

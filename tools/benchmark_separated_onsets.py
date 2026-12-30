@@ -28,6 +28,7 @@ RATE = 48000
 BANKS = {
     "archive": ("pulse-separated-v1.json", "3aa0ce4d70e3eee4ae7c72cac29af121b9c7ed3009b48b5fe0c76d071da15d29"),
     "holdout": ("pulse-holdout-v2.json", "63b00a4cfbf3ba5f5c4be55c761d8ac0bf4d0df58a6dcdcef1a0cfb0ff21320b"),
+    "blind": ("pulse-holdout-v3.json", "8995cfa806b11da6fb515d28d6c9c06f95d73c1c28b60bcd1c0b94860e20a7bd"),
 }
 
 
@@ -169,7 +170,7 @@ def summarize(scenes, division=None):
 
 def run(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--suite", choices=["archive", "holdout", "all"], default="archive")
+    parser.add_argument("--suite", choices=(*BANKS, "development", "all"), default="archive")
     parser.add_argument("--live", action="store_true", help="Run the real local separator")
     parser.add_argument("--sources", type=Path)
     parser.add_argument("--case", help="One exact case ID")
@@ -185,10 +186,13 @@ def run(argv=None):
     paths = json.loads(args.sources.read_text("utf-8-sig")) if args.sources else {}
     runtime = args.ffmpeg or policy.get("ffmpeg", "ffmpeg")
     reference = {panel["id"]: panel for panel in read_bank()}
+    from tools.separated_evidence import build_id
+    signature = build_id()
     reports = {}
     ok = True
+    selected = {"development": ("archive", "holdout"), "all": tuple(BANKS)}
     with limit_scope(native=True):
-        for suite in BANKS if args.suite == "all" else (args.suite,):
+        for suite in selected.get(args.suite, (args.suite,)):
             scenes = []
             for spec in read_cases(suite):
                 key = spec["id"]
@@ -211,7 +215,9 @@ def run(argv=None):
                                   scenes=scenes if args.details else [])
     if not reports:
         parser.error("No such case")
-    print(json.dumps(dict(live=args.live, rate=RATE, groups=reports, preserved=ok),
+    if signature != build_id():
+        raise ValueError("Detector changed during measurement")
+    print(json.dumps(dict(live=args.live, rate=RATE, groups=reports, preserved=ok, selector=signature),
                      sort_keys=True, allow_nan=False, default=lambda n: n.item()))
     return 0 if ok else 1
 

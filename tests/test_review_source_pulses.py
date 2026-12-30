@@ -29,6 +29,7 @@ def test_native_region_and_layer_are_bound_to_files(tmp_path):
               role="head",beats_per_bar=3,rate=rate)
     report=json.loads(json.dumps(review(spec),default=_native,allow_nan=False))
     assert "attack_review" not in report
+    assert "control_preview" not in report
     checked = review({**spec, "attack_review": True})
     assert "layer_audit" not in report
     assert checked["layer_audit"]["advisory_only"]
@@ -36,6 +37,10 @@ def test_native_region_and_layer_are_bound_to_files(tmp_path):
     assert all(v["frame"] is None for v in checked["layer_audit"]["measurements"])
     assert checked["attack_review"]["advisory_only"]
     assert checked["attack_review"]["per_subdivision"] == [0]*4
+    preview = checked["control_preview"]
+    assert preview["contexts"] == 1 and not preview["selected"]
+    assert preview["advisory_only"] and not preview["playback_changed"]
+    assert preview["source_frames"] == list(range(32000, 56001, 2000))
     assert checked["points"] == report["points"]
     assert checked["metrics"] == report["metrics"]
     assert checked["spacing"] == report["spacing"]

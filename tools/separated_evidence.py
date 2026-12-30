@@ -48,6 +48,8 @@ def _change_time(row, sign):
 def compact(measured, group):
     if measured["rate"] != RATE or type(measured["live"]) is not bool:
         raise ValueError("Invalid benchmark settings")
+    if not _digest(measured.get("selector")):
+        raise ValueError("Missing detector fingerprint from the measurement")
     src = measured["groups"][group]
     if src["bank"] != BANKS[group][1]:
         raise ValueError("Incompatible panel")
@@ -57,7 +59,7 @@ def compact(measured, group):
                        record["stereo"], record["drums"],
                        [_change_time(r, -1) for r in record["rows"]]])
     packed = dict(schema=SCHEMA, rate=RATE, panel=group, bank=src["bank"],
-                  live=measured["live"], selector=build_id(), scenes=scenes,
+                  live=measured["live"], selector=measured["selector"], scenes=scenes,
                   columns=list(COLUMNS))
     scores = rescore(packed)
     for name in ("total", "meters", "parts"):
@@ -117,7 +119,7 @@ def rescore(packed):
     if (packed.get("schema") != SCHEMA or packed["columns"] != list(COLUMNS)
             or packed["rate"] != RATE or packed["bank"] != BANKS[group][1]
             or type(packed["live"]) is not bool or not _digest(packed["selector"])
-            or group == "holdout" and not packed["live"]):
+            or group != "archive" and not packed["live"]):
         raise ValueError("Incompatible evidence")
     cases = read_cases(group)
     old = read_bank() if group == "archive" else [None]*len(cases)
