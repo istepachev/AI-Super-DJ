@@ -71,3 +71,49 @@ def test_unusable_stereo_and_changed_prior_are_rejected():
             diag.measure(audio, bad)
     with pytest.raises(ValueError):
         diag.measure(audio.astype(float), clock)
+
+
+def test_all_four_companion_panels_keep_the_rivals_and_absences():
+    import gzip
+    import hashlib
+    import json
+    from pathlib import Path
+
+    root = Path(diag.__file__).resolve().parent
+    blob = gzip.decompress((root / "pulse-companion-v1.json.gz").read_bytes())
+    assert hashlib.sha256(blob).hexdigest() == "d5d9ae68829bc3f4506cf5d8b1bfe1293d0ce32b695323d9d0aef3d33ea0411c"
+    counts, controls, kinds = Counter(), Counter(), Counter()
+    seen = []
+    versions = {"archive": 3, "holdout": 3, "blind": 2, "challenge": 1}
+    for record, (group, version) in zip(json.loads(blob), versions.items(), strict=True):
+        assert record["panel"] == group
+        path = root / f"pulse-separated-{group}-live-v{version}.json.gz"
+        panel = diag.evidence.read_json(path)
+        result = diag.score(panel, record, detail=True)
+        assert not result["approved"] and not result["playback_changed"] and result["advisory_only"]
+        for totals, key in zip((counts, controls, kinds), ("counts", "controls", "alternatives"), strict=True):
+            totals.update(result[key])
+        seen.extend(result["details"])
+        wrong = copy.deepcopy(record)
+        wrong["items"][0][0][-1] = "f"*64
+        with pytest.raises(ValueError):
+            diag.score(panel, wrong)
+    assert counts == {"cells": 12880,
+                      "found": 37,
+                      "different": 15,
+                      "protected": 8,
+                      "with_competitor": 9,
+                      "all_controls": 10,
+                      "similar": 22}
+    assert kinds == {"other_time": 2, "within_250us": 12, "ambient": 1}
+    assert controls == {"baseline": 37,
+                        "same_sample": 398,
+                        "negative": 74,
+                        "missing": 6,
+                        "prior_outside": 2,
+                        "near": 1}
+    assert len(seen) == counts["different"]
+    signals = {(v["scene"], v["slot"]): v for v in seen}
+    for label in (("challenge-bed-13", 54), ("new-music-25", 16)):
+        event = signals[label]
+        assert event["conflicting_views"] == 6 and abs(event["label_error"]) <= 12
