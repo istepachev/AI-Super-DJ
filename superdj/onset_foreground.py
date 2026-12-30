@@ -41,13 +41,17 @@ def tail_window(a, b, va, vb, rate):
     return min(.38, max(.16, .33*(len(a)/rate-end)))
 
 
+def check_retention(retention):
+    if (isinstance(retention, bool) or not isinstance(retention, Real)
+            or not math.isfinite(retention) or not 0. <= retention <= 1.):
+        raise ValueError("Retention should be a fraction")
+
+
 def probe(a, b, output, rate, *, voices=None, retention=.68):
     """Make an in-memory provisional sum. No gain, limiter or saved mix is read."""
     if type(rate) is not int or not 32000 <= rate <= 192000:
         raise ValueError("Invalid sample rate")
-    if (isinstance(retention, bool) or not isinstance(retention, Real)
-            or not math.isfinite(retention) or not 0. <= retention <= 1.):
-        raise ValueError("Retention should be a fraction")
+    check_retention(retention)
     stamps = [onset_route._integer(t) for t in output]
     if (len(stamps) < 5 or (len(stamps)-1) % 4 or stamps[0] != 0
             or any(t >= u for t, u in zip(stamps, stamps[1:]))):
