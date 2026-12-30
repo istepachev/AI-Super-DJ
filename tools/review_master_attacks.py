@@ -72,7 +72,7 @@ def _error(span, rate):
     return "within" if max(map(abs, span))*4000 <= rate else "outside"
 
 
-def review(source, deck, other, mixed, clock):
+def review(source, deck, other, mixed, clock, *, inspect_eq=False):
     validate(clock)
     rate = clock["rate"]
     for field, a in zip(("source_pcm", "deck_pcm", "other_pcm", "mix_pcm"),
@@ -95,6 +95,9 @@ def review(source, deck, other, mixed, clock):
         rows.append(dict(id=i, isolated=isolated, study=probe, deck_reference=relative,
                          deck_timing=_error(a, rate), master_timing=_error(b, rate),
                          additional_range=introduced, additional_timing=_error(introduced, rate)))
+        if inspect_eq:
+            from superdj.onset_sum import recheck_sum
+            rows[-1]["equalizer_review"] = recheck_sum(source, mixed, other, at, target, rate)
     unresolved = [p["id"] for p in rows if any(p[k] != "within" for k in
                   ("deck_timing", "master_timing", "additional_timing"))]
     return dict(schema="master-attack-review-v1", clock=clock, advisory_only=True, cleared=False,
@@ -105,11 +108,13 @@ def run(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     for name in ("source", "deck", "other", "master", "clock"):
         parser.add_argument("--"+name, type=Path, required=True)
+    parser.add_argument("--check-eq", action="store_true",
+                        help="also fit the opposing EQ on flanks, without changing clearance")
     args = parser.parse_args(argv)
     clock = json.loads(args.clock.read_text("utf-8-sig"))
     with limit_scope(native=True):
         inputs = read_inputs((args.source, args.deck, args.other, args.master), clock)
-        result = review(*inputs, clock)
+        result = review(*inputs, clock, inspect_eq=args.check_eq)
     print(json.dumps(result, sort_keys=True, allow_nan=False))
     return int(bool(result["requires_review"]))
 

@@ -12,6 +12,7 @@ from scipy import fft
 from scipy.signal import find_peaks
 
 from .attack_ramp import _kernel
+from .onset_polarity import predicted_corner
 from .pulse_spectral import difference_fit, stereo_fit
 
 
@@ -97,7 +98,7 @@ def _resolve(edges, views, rate):
     return sorted(starts)[2], "trailing", starts
 
 
-def corner_contact(source, guide, width, prior, rate):
+def corner_contact(source, guide, width, prior, rate, *, check_polarity=False):
     """Measure a tonal contact for listening. No adjustment of approved marks."""
     radius = min(width//2, round(.085*rate))
     start, stop = int(guide-radius+1), int(guide+radius)
@@ -120,10 +121,16 @@ def corner_contact(source, guide, width, prior, rate):
             if body is None:
                 return
             views = _confirm(source, at, rate, body["hz"])
-            if not views:
-                return
-            result = _resolve(edges, views, rate)
+            result = _resolve(edges, views, rate) if views else None
             if result is None:
+                if not check_polarity:
+                    return
+                agreement = predicted_corner(source, at, prior, np.asarray(edges[1]["axis"]),
+                                             body["hz"], rate)
+                if agreement:
+                    return dict(method="predicted_corner", frame=at, side="rising",
+                                trials=[v["frame"] for v in edges], body=body, edges=edges,
+                                views=views, prediction=agreement, advisory_only=True)
                 return
             frame, side, trials = result
             if (not all(start <= v < stop for v in trials) or

@@ -1,0 +1,47 @@
+"""Additional stereo listening markers. Never substitute them for a drum vote."""
+from __future__ import annotations
+
+from .onset_burst import noise_start
+from .onset_timbre import corner_contact
+
+
+def _observe(source, guide, width, prior, rate):
+    tonal = corner_contact(source, guide, width, prior, rate, check_polarity=True)
+    burst = noise_start(source, guide, width, prior, rate)
+    return [v for v in (tonal, burst) if v is not None]
+
+
+def recheck_contact(source, guide, width, prior, rate):
+    """Repeat the entire search from both displaced starts on the same PCM."""
+    first = _observe(source, guide, width, prior, rate)
+    if not first:
+        return
+    step = round(.0005*rate)
+    additional = [_observe(source, guide+dx, width, prior, rate) for dx in (-step, step)]
+    methods = [p["method"] for p in first]
+    if any([p["method"] for p in group] != methods for group in additional):
+        return
+    trials = [t for group in (first, *additional) for mark in group for t in mark["trials"]]
+    if (not trials or (max(trials)-min(trials))*4000 > rate or
+            not all(2*abs(t-guide) < width for t in trials)):
+        return
+    return dict(first[0], trials=trials, corroboration=first[1:], rechecks=additional,
+                shifts=[-step, step])
+
+
+def inspect_remaining(source, guides, cells, rate):
+    """Run only after completing the original listening pass and arbitration.
+
+    A previous disagreement, veto or protected mark is conclusive here.
+    Timing references in the original records remain unchanged.
+    """
+    for i, cell in enumerate(cells):
+        if (cell["status"] != "unchanged" or len(guides) < 2 or
+                cell.get("stereo_veto") or "refused_proposal" in cell or
+                cell["original"] != cell["first"]):
+            continue
+        guide = int(guides[i])
+        width = min(abs(guide-int(guides[k])) for k in (i-1, i+1) if 0 <= k < len(guides))
+        result = recheck_contact(source, guide, width, cell["original"], rate)
+        if result is not None:
+            cell.update(status="source_only", first=result["frame"], proposal=result)
