@@ -10,6 +10,7 @@ from superdj import onset_review as checks
 from superdj import onset_route as route
 from superdj.resource_limits import limit_scope
 from tools.review_deck_transport import pcm_id
+from tools.review_dry_pair import identity
 from tools.review_master_attacks import read_interval, validate, validate_manifest
 
 
@@ -69,7 +70,8 @@ def review(source, deck, other, master, plan, *, detail=False, check_edges=False
         results.append(item)
     requires = [r["slot"] for r in results if r["verdict"] != "within_250us"]
     return dict(schema="subdivision-path-readback-v1", advisory_only=True, cleared=False,
-                rate=rate, rows=results, counts=checks.statistics(results), review=requires)
+                rate=rate, rows=results, counts=checks.statistics(results), review=requires,
+                clock_sha256=identity(plan), observations_sha256=identity([v["proof"] for v in results]))
 
 
 def run(argv=None):
