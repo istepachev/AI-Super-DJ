@@ -7,6 +7,7 @@ import numpy as np
 
 from superdj import onset_horizon as horizon
 from superdj import onset_review as checks
+from superdj import onset_reciprocal as search, onset_reciprocal_mix as returned
 from superdj import onset_route as route
 from superdj.resource_limits import limit_scope
 from tools.review_deck_transport import pcm_id
@@ -40,7 +41,7 @@ def unpack(plan):
     return manifest, positions, set(pins)
 
 
-def review(source, deck, other, master, plan, *, detail=False, check_edges=False):
+def review(source, deck, other, master, plan, *, detail=False, check_edges=False, check_returns=False):
     manifest, rows, pins = unpack(plan)
     rate = manifest["rate"]
     for i, (signal, key) in enumerate(zip((source, deck, other, master),
@@ -66,6 +67,17 @@ def review(source, deck, other, master, plan, *, detail=False, check_edges=False
                           master=horizon.master(source, master, other, a, b, rate))
             note = horizon.supplement(row, record, second, rate, pin=row["slot"] in pins)
             item["supplementary"] = dict(note, evidence=second)
+        if check_returns and record and item["signed"]["isolated"] is None:
+            a, b = row["source"], row["target"]
+            dry = search.measure(source, deck, a, b, rate)
+            decision = search.compare(record[0], dry, rate)
+            extra = dict(dry=dry)
+            if decision["status"] in {"additional", "search_boundary"}:
+                extra = returned.examine(source, deck, other, master, a, b, rate)
+                if extra["dry"] != dry:
+                    raise ValueError("Changed reciprocal dry reading")
+                decision = returned.assess(row, record, extra, rate, pin=row["slot"] in pins)
+            item["reciprocal"] = dict(result=decision, evidence=extra)
         item["proof"] = proof if detail else record
         results.append(item)
     requires = [r["slot"] for r in results if r["verdict"] != "within_250us"]
@@ -80,12 +92,15 @@ def run(argv=None):
         parser.add_argument("--"+name, type=Path, required=True)
     parser.add_argument("--detail", action="store_true", help="include all correlation probes")
     parser.add_argument("--check-edges", action="store_true")
+    parser.add_argument("--check-returns", action="store_true",
+                        help="Check eligible reciprocal readings, including four absent-source tests")
     args = parser.parse_args(argv)
     plan = json.loads(args.clock.read_text("utf-8-sig"))
     manifest, _, _ = unpack(plan)
     with limit_scope(native=True):
         signals = read_interval((args.source, args.deck, args.other, args.master), manifest)
-        result = review(*signals, plan, detail=args.detail, check_edges=args.check_edges)
+        result = review(*signals, plan, detail=args.detail, check_edges=args.check_edges,
+                        check_returns=args.check_returns)
     print(json.dumps(result, sort_keys=True, allow_nan=False))
     return int(bool(result["review"]))
 
