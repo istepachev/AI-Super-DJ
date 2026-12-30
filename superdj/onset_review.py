@@ -45,32 +45,37 @@ def _check_path(key, status):
         raise ValueError("Method does not apply to this signal pair")
 
 
+def interval(key, record, rate):
+    """Validate a single link, even when no master has been rendered yet."""
+    rate = route._integer(rate)
+    if key not in PATHS or not 32000 <= rate <= 192000:
+        raise ValueError("Invalid signal route or rate")
+    deltas = [round(rate*d) for d in (0., -.010375, .010375, -.0005, .0005)]
+    checks, nulls = record
+    if len(nulls) not in ((0,) if key == "isolated" else (0, 4)):
+        raise ValueError("Incomplete absence checks")
+    bounds = []
+    for expected, (d, status, value) in zip(deltas, checks, strict=True):
+        if route._integer(d) != expected:
+            raise ValueError("Changed displacement")
+        _check_path(key, status)
+        result = _span(status, value, rate)
+        if result is not None:
+            bounds.extend(result)
+    if key != "isolated" and not nulls and checks[0][1] != "edge":
+        raise ValueError("Missing opponent")
+    absent = []
+    for status, value in nulls:
+        _check_path(key, status)
+        absent.append(_span(status, value, rate))
+    stable = (len(bounds) == 10 and (max(bounds)-min(bounds))*4000 <= rate
+              and all(result is None for result in absent))
+    return [min(bounds), max(bounds)] if stable else None
+
+
 def intervals(record, rate):
     """A missing shift or a single false positive withholds the entire estimate."""
-    rate = route._integer(rate)
-    deltas = [round(rate*d) for d in (0., -.010375, .010375, -.0005, .0005)]
-    spans = {}
-    for key, (checks, nulls) in zip(PATHS, record, strict=True):
-        if len(nulls) not in ((0,) if key == "isolated" else (0, 4)):
-            raise ValueError("Incomplete absence checks")
-        bounds = []
-        for expected, (d, status, value) in zip(deltas, checks, strict=True):
-            if route._integer(d) != expected:
-                raise ValueError("Changed displacement")
-            _check_path(key, status)
-            result = _span(status, value, rate)
-            if result is not None:
-                bounds.extend(result)
-        if key != "isolated" and not nulls and checks[0][1] != "edge":
-            raise ValueError("Missing opponent")
-        absent = []
-        for status, value in nulls:
-            _check_path(key, status)
-            absent.append(_span(status, value, rate))
-        stable = (len(bounds) == 10 and (max(bounds)-min(bounds))*4000 <= rate
-                  and all(result is None for result in absent))
-        spans[key] = [min(bounds), max(bounds)] if stable else None
-    return spans
+    return {key: interval(key, link, rate) for key, link in zip(PATHS, record, strict=True)}
 
 
 def shifted_target(row, pin):
