@@ -21,7 +21,8 @@ from superdj.resources import memory_policy
 from tools.review_deck_transport import pcm_id
 
 
-def validate(clock):
+def validate_manifest(clock):
+    """Validate identities and the lossless interval, even when no events survived."""
     required = {"schema", "rate", "master_start", "frames", "source_pcm",
                 "deck_pcm", "other_pcm", "mix_pcm", "points"}
     if (not isinstance(clock, dict) or set(clock) != required or
@@ -32,7 +33,13 @@ def validate(clock):
             raise ValueError("Invalid sample coordinates")
     if not 16000 <= clock["rate"] <= 192000 or not clock["frames"]:
         raise ValueError("Invalid readback range")
-    if not isinstance(clock["points"], list) or not clock["points"]:
+    if not isinstance(clock["points"], list):
+        raise ValueError("Invalid source contacts")
+
+
+def validate(clock):
+    validate_manifest(clock)
+    if not clock["points"]:
         raise ValueError("Supply the confirmed source contacts")
     last = -1
     for point in clock["points"]:
@@ -46,6 +53,12 @@ def validate(clock):
 def read_inputs(paths, clock):
     """Read only the declared interval of the lossless master."""
     validate(clock)
+    return read_interval(paths, clock)
+
+
+def read_interval(paths, clock):
+    """Also used by complete clocks with explicit empty source positions."""
+    validate_manifest(clock)
     if len(paths) != 4 or any(p.samefile(q) for i, p in enumerate(paths) for q in paths[:i]):
         raise ValueError("Use four different files")
     with ExitStack() as stack:

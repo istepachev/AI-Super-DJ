@@ -9,7 +9,7 @@ from superdj import onset_review as checks
 from superdj import onset_route as route
 from superdj.resource_limits import limit_scope
 from tools.review_deck_transport import pcm_id
-from tools.review_master_attacks import read_inputs, validate
+from tools.review_master_attacks import read_interval, validate, validate_manifest
 
 
 def unpack(plan):
@@ -29,7 +29,10 @@ def unpack(plan):
     manifest.update(schema="master-attack-clock-v1",
                     points=[[r["slot"], r["source"], r["target"]] for r in positions
                             if r["status"] == "measured"])
-    validate(manifest)
+    if manifest["points"]:
+        validate(manifest)
+    else:
+        validate_manifest(manifest)
     if plan["rate"] < 32000 or plan["frames"] != plan["output_frames"][-1]:
         raise ValueError("Bad output clock or unsupported rate")
     return manifest, positions, set(pins)
@@ -70,7 +73,7 @@ def run(argv=None):
     plan = json.loads(args.clock.read_text("utf-8-sig"))
     manifest, _, _ = unpack(plan)
     with limit_scope(native=True):
-        signals = read_inputs((args.source, args.deck, args.other, args.master), manifest)
+        signals = read_interval((args.source, args.deck, args.other, args.master), manifest)
         result = review(*signals, plan, detail=args.detail)
     print(json.dumps(result, sort_keys=True, allow_nan=False))
     return int(bool(result["review"]))

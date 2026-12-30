@@ -145,3 +145,19 @@ def test_clock_and_identity_checks_precede_any_measurement(bad, monkeypatch):
     monkeypatch.setattr(cli.route, "follow", lambda *args: pytest.fail("unvalidated input"))
     with pytest.raises(ValueError):
         cli.review(*data, plan)
+
+
+def test_all_unobserved_positions_keep_their_slots_without_claiming_a_vote(monkeypatch):
+    from tools.review_master_attacks import validate
+    data, plan = _example()
+    plan["cells"] = [[i, "unconfirmed", None, 0] for i in plan["source_frames"][:-1]]
+    manifest, rows, locked = cli.unpack(plan)
+    assert not manifest["points"] and len(rows) == 4 and not locked
+    with pytest.raises(ValueError):
+        validate(manifest)  # a point-only audit still requires real points
+    monkeypatch.setattr(cli.route, "follow", lambda *args: pytest.fail("no source event"))
+    result = cli.review(*data, plan)
+    assert result["review"] == [0, 1, 2, 3]
+    assert result["counts"] == {"unconfirmed": 4}
+    assert all(v["proof"] is None for v in result["rows"])
+    assert not result["cleared"]
